@@ -17,12 +17,14 @@
 namespace feeds {
 namespace {
 
-struct AnalysisPause {
-    AnalysisPause() : was_enabled(enable_auto(false)) {}
-    ~AnalysisPause() {
+class AnalysisState {
+public:
+    explicit AnalysisState(bool enabled) : was_enabled(enable_auto(enabled)) {}
+    ~AnalysisState() {
         enable_auto(was_enabled);
     }
 
+private:
     const bool was_enabled;
 };
 
@@ -129,7 +131,7 @@ public:
 
         applying_ = true;
         {
-            const AnalysisPause pause;
+            const AnalysisState pause(false);
             show_applying(0);
             if (user_cancelled()) {
                 applying_ = false;
@@ -137,6 +139,7 @@ public:
             }
         }
 
+        const AnalysisState resume(true);
         const bool finished = restricted_ ? drain_candidates(result) : auto_wait();
         applying_ = false;
         return finished;
@@ -181,7 +184,7 @@ private:
 
             // Yield to the Cancel button without letting IDA's idle loop
             // consume the next signature before its candidate list is installed.
-            const AnalysisPause pause;
+            const AnalysisState pause(false);
             if (entry != nullptr && progress_due()) {
                 show_applying(static_cast<std::size_t>(entry - entries_.data()));
             }
@@ -260,7 +263,7 @@ ApplicationResult apply_signatures(const ApplicationBatch &batch) {
     ApplicationProgress progress(total, restricted);
     std::size_t attempted = 0;
     {
-        const AnalysisPause pause;
+        const AnalysisState pause(false);
         for (const auto &signature : batch.paths) {
             if (user_cancelled()) {
                 result.cancelled = true;

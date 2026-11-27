@@ -9,6 +9,7 @@
 #include <memory>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 
 #include <ida.hpp>
 #include <auto.hpp>
@@ -128,13 +129,57 @@ public:
         return {analysis_, inf_get_database_change_count()};
     }
 
+    DatabaseRevision capture() {
+        chunks_.clear();
+        chunks_.reserve(get_fchunk_qty());
+
+        const auto first = inf_get_min_ea();
+        fchunk_info_t chunk;
+        if (get_fchunk_info(&chunk, first) || get_next_fchunk_info(&chunk, first)) {
+            do {
+                chunks_.emplace(chunk.start_ea, chunk_state(chunk));
+            } while (get_next_fchunk_info(&chunk, chunk.start_ea));
+        }
+
+        tracking_chunks_ = true;
+        return current();
+    }
+
     void invalidate() {
         if (get_dbctx_id() == database_) {
             ++analysis_;
+            tracking_chunks_ = false;
         }
     }
 
 private:
+    struct ChunkState {
+        ea_t end;
+        uint64 flags;
+
+        bool operator==(const ChunkState &) const = default;
+    };
+
+    static ChunkState chunk_state(const fchunk_info_t &chunk) {
+        constexpr uint64 match_flags = FUNC_LIB | FUNC_THUNK | FUNC_TAIL | FUNC_NORET;
+        return {chunk.end_ea, chunk.get_flags() & match_flags};
+    }
+
+    void check_function(ea_t address) {
+        if (!tracking_chunks_ || get_dbctx_id() != database_) {
+            return;
+        }
+
+        // IDA can emit function_updated for stack analysis and editor bookkeeping.
+        // Invalidate only when the chunk's range or FLIRT-relevant flags changed.
+        const auto saved = chunks_.find(address);
+        fchunk_info_t chunk;
+        if (saved == chunks_.end() || !get_fchunk_info(&chunk, address) ||
+            chunk.start_ea != address || saved->second != chunk_state(chunk)) {
+            invalidate();
+        }
+    }
+
     class UndoListener final : public event_listener_t {
     public:
         explicit UndoListener(DatabaseRevisionTracker &owner) : owner_(owner) {}
@@ -150,7 +195,7 @@ private:
         DatabaseRevisionTracker &owner_;
     };
 
-    ssize_t idaapi on_event(ssize_t event, va_list) noexcept override {
+    ssize_t idaapi on_event(ssize_t event, va_list args) noexcept override {
         switch (event) {
         case idb_event::idasgn_loaded:
         case idb_event::renamed:
@@ -158,11 +203,21 @@ private:
         case idb_event::make_code:
         case idb_event::make_data:
         case idb_event::destroyed_items:
+        case idb_event::byte_patched:
         case idb_event::function_added:
-        case idb_event::function_updated:
         case idb_event::func_deleted:
+        case idb_event::function_tail_appended:
+        case idb_event::function_tail_deleted:
+        case idb_event::function_tail_owner_changed:
+        case idb_event::set_function_start:
+        case idb_event::set_function_end:
+        case idb_event::segment_added:
+        case idb_event::segm_moved:
         case idb_event::segment_attrs_updated:
             invalidate();
+            break;
+        case idb_event::function_updated:
+            check_function(va_arg(args, ea_t));
             break;
         }
 
@@ -171,6 +226,8 @@ private:
 
     ssize_t database_;
     std::uint64_t analysis_ = 0;
+    std::unordered_map<ea_t, ChunkState> chunks_;
+    bool tracking_chunks_ = false;
     UndoListener undo_;
 };
 
@@ -317,7 +374,9 @@ public:
         if (job_) {
             return false;
         }
-        if (is_apply_command(command) && !is_auto_enabled()) {
+        // IDA pauses the scheduler while dispatching a menu action. Use the
+        // database setting to distinguish that pause from a user-disabled scheduler.
+        if (is_apply_command(command) && !inf_is_auto_enabled()) {
             return false;
         }
         if (is_apply_command(command) || command == Command::probe) {
@@ -545,7 +604,7 @@ private:
 
         auto temp = std::make_shared<TempDirectory>();
         const auto snapshot = temp->path() / "snapshot.i64";
-        const auto revision = revision_.current();
+        const auto revision = revision_.capture();
         if (!save_database(path_text(snapshot).c_str(), DBFL_TEMP)) {
             throw std::runtime_error("IDA could not save a probe snapshot");
         }
@@ -570,6 +629,10 @@ private:
         if (batch.paths.empty()) {
             msg("IDA Feeds: no signatures to apply, %zu cached misses, %zu without current probe addresses\n",
                 batch.skipped_no_match, batch.skipped_without_addresses);
+            if (batch.skipped_without_addresses != 0) {
+                info("No selected signatures have current probe addresses.\n"
+                     "Probe the selection again or use Apply selected signatures (full scan).");
+            }
             return;
         }
 
@@ -582,6 +645,7 @@ private:
 
         applying_ = true;
         revision_.invalidate();
+        msg("IDA Feeds: applying %zu signatures\n", batch.paths.size());
         if (batch.covered_probe_claims != 0) {
             msg("IDA Feeds: %zu signatures cover %zu distinct probe matches, omitted %zu alternatives\n",
                 batch.paths.size(), batch.covered_probe_claims, batch.skipped_redundant);
