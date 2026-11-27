@@ -1,0 +1,27 @@
+{
+    "$schema": "https://hcli.docs.hex-rays.com/schemas/ida-plugin.json",
+    "IDAMetadataDescriptorVersion": 1,
+    "plugin": {
+        "name": "ida-feeds-native",
+        "entryPoint": "ida_feeds_native",
+        "version": "1.0.0",
+        "idaVersions": "==9.5",
+        "platforms": [
+            "linux-aarch64",
+            "linux-x86_64",
+            "macos-aarch64",
+            "macos-x86_64",
+            "windows-aarch64",
+            "windows-x86_64"
+        ],
+        "description": "Parallel FLIRT signature discovery, isolated IDALib probing, and Rust signature generation.",
+        "categories": ["ui-ux-and-visualization"],
+        "keywords": ["FLIRT", "signatures", "Rust"],
+        "urls": {
+            "repository": "https://github.com/19h/ida-feeds-native"
+        },
+        "authors": [
+            { "name": "19h", "email": "280212+19h@users.noreply.github.com" }
+        ]
+    }
+}

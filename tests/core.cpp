@@ -1,0 +1,228 @@
+#include "catalog.hpp"
+#include "platform.hpp"
+#include "probe.hpp"
+#include "rust.hpp"
+
+#include <algorithm>
+#include <array>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+
+namespace {
+using namespace feeds;
+using namespace std::chrono_literals;
+
+void require(bool passed, const char *message) {
+    if (!passed) {
+        throw std::runtime_error(message);
+    }
+}
+
+void write_file(const fs::path &path, const std::string &data) {
+    std::ofstream output(path, std::ios::binary);
+    output.write(data.data(), data.size());
+    output.close();
+    require(bool(output), "Could not write test fixture");
+}
+
+void write_signature(const fs::path &path, unsigned version, unsigned title_offset, bool startup) {
+    std::string header(60, '\0');
+    header.replace(0, 6, "IDASGN");
+    header[6] = static_cast<char>(version);
+    header[7] = 13;
+    header[8] = 0x20;
+    header[16] = startup;
+    header[18] = 3;
+    header[34] = 7;
+    header[37] = 4;
+    header[38] = 1;
+    header.replace(title_offset, 7, "Fixture");
+
+    write_file(path, header);
+}
+
+void test_catalog(const fs::path &root) {
+    constexpr std::array<unsigned, 8> offsets{35, 37, 41, 41, 43, 43, 45, 46};
+    const auto nested = root / "nested";
+    fs::create_directories(nested);
+
+    for (std::size_t i = 0; i < offsets.size(); ++i) {
+        const auto version = unsigned(i) + 4;
+        const auto file = nested / (std::to_string(version) + ".SIG");
+        write_signature(file, version, offsets[i], version == 11);
+
+        const auto info = read_signature(file);
+        require(info && info->version == version && info->title == "Fixture", "Incorrect version/title");
+        require(info->processor == 13 && info->formats == 0x20, "Incorrect metadata");
+        require(info->modules == (version < 6 ? 3 : 260), "Incorrect module count");
+        require(info->startup == (version == 11), "Incorrect startup flag");
+    }
+
+    write_file(root / "bad.sig", "IDASGN");
+    write_file(root / "ignore.txt", {});
+    std::error_code symlink_error;
+    fs::create_directory_symlink(root, nested / "cycle", symlink_error);
+#ifndef _WIN32
+    require(!symlink_error, "Cannot create directory symlink");
+#endif
+    fs::create_symlink(nested / "10.SIG", nested / "duplicate.sig", symlink_error);
+#ifndef _WIN32
+    require(!symlink_error, "Cannot create signature alias");
+#endif
+    const auto serial = scan_catalog(root, 1);
+    const auto parallel = scan_catalog(root, 8);
+
+    require(serial.entries.size() == 8 && serial.rejected == 1 && serial.unreadable == 0,
+            "Catalog failed to handle cycle, alias, or malformed file");
+    require(parallel.entries.size() == serial.entries.size() && parallel.rejected == 1,
+            "Parallel catalog differs from serial catalog");
+    require(std::ranges::equal(serial.entries, parallel.entries, {}, &Signature::path, &Signature::path),
+            "Parallel catalog order is unstable");
+}
+
+void test_result_protocol() {
+    const ProbeResult original{3, {{0x123456789, "spaces \"quotes\" and\nnewline"}}, ""};
+    std::stringstream stream;
+    write_result(stream, original);
+    const auto copy = read_result(stream);
+
+    require(copy.modules == original.modules && copy.error.empty() && copy.matches.size() == 1,
+            "Probe result round trip failed");
+    require(copy.matches[0].address == original.matches[0].address &&
+                copy.matches[0].name == original.matches[0].name,
+            "Probe match round trip failed");
+}
+
+void test_rust_identity(const fs::path &root) {
+    const std::string commit = "25ef9e3d85d934b27d9dada2f9dd52b1dc63bb04";
+    const auto binary = root / "rust-input";
+    const auto tags = root / "tags.json";
+
+    write_file(binary, std::string(256 * 1024 + 93, 'x') + "/rustc/" + commit + "/library/core");
+    write_file(tags, "{\"" + commit + "\": \"1.77.2\"}");
+    const auto identity = identify_rust(binary, tags);
+
+    require(identity.commit == commit && identity.version == "1.77.2", "Rust identity across chunk boundary");
+}
+
+void test_process(const fs::path &root, const fs::path &program) {
+#ifndef _WIN32
+    const auto worker = root / "extracted-worker";
+    write_file(worker, "");
+    fs::permissions(worker, fs::perms::owner_read | fs::perms::owner_write);
+    prepare_bundled_executable(worker);
+    require(fs::status(worker).permissions() == fs::perms::owner_all,
+            "Worker execute permission repair failed");
+#endif
+
+    const std::array<std::string, 4> arguments{path_text(program), "echo", "hé llo \"world\"", "trailing\\"};
+    const auto log = root / "quoted output.log";
+    require(run_process(arguments, log) == 0, "Child process could not preserve its arguments");
+
+    write_file(root / "digest", "abc");
+    require(archive_sha256(root / "digest", log, {}) ==
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "SHA-256 verification failed");
+
+    std::stop_source stop;
+    std::jthread interrupter([&] {
+        std::this_thread::sleep_for(75ms);
+        stop.request_stop();
+    });
+
+    const std::array<std::string, 2> args{path_text(program), "sleep"};
+    try {
+        run_process(args, root / "sleep.log", stop.get_token(), 2s);
+    } catch (const std::runtime_error &error) {
+        require(std::string_view(error.what()) == "Cancelled", "Cancellation failed");
+        return;
+    }
+
+    throw std::runtime_error("Cancelled process unexpectedly completed");
+}
+
+int mock_worker(const fs::path &job_list, const fs::path &result_dir) {
+    write_file(result_dir / "ready", {});
+    std::ifstream input(job_list);
+    std::string path;
+    unsigned index = 0;
+
+    while (input >> std::quoted(path)) {
+        if (text_path(path).filename() == "failure.sig") {
+            return 7;
+        }
+
+        const auto pending = result_dir / "pending";
+        {
+            std::ofstream output(pending);
+            write_result(output, {1, {{0x100, path}}, {}});
+        }
+        fs::rename(pending, result_dir / std::to_string(index++));
+    }
+
+    return 0;
+}
+
+void test_worker_recovery(const fs::path &root, const fs::path &program) {
+    const auto snapshot = root / "dummy.i64";
+    write_file(snapshot, "dummy snapshot");
+    const std::array<fs::path, 3> jobs{"first.sig", "failure.sig", "last.sig"};
+    ProbeBatch batch;
+    probe_batch(fs::canonical(program), snapshot, jobs, 1, batch, {});
+
+    require(batch.completed == jobs.size(), "Not all jobs accounted for");
+    require(batch.results[0].modules == 1 && batch.results[0].matches.front().name == "first.sig",
+            "Initial result was lost during worker failure");
+    require(!batch.results[1].modules && batch.results[1].error.find("status 7") != std::string::npos,
+            "Worker process failure was not attributed to the interrupted item");
+    require(batch.results[2].modules == 1 && batch.results[2].matches.front().name == "last.sig",
+            "Worker restart failed to complete remaining jobs");
+}
+} // namespace
+
+static int test_main(std::span<const std::string> arguments) {
+    try {
+        if (arguments.size() == 5 && arguments[1] == "probe-worker") {
+            return mock_worker(text_path(arguments[3]), text_path(arguments[4]));
+        }
+        if (arguments.size() == 4 && arguments[1] == "echo") {
+            return arguments[2] == "hé llo \"world\"" && arguments[3] == "trailing\\" ? 0 : 1;
+        }
+        if (arguments.size() == 2 && arguments[1] == "sleep") {
+            std::this_thread::sleep_for(5s);
+            return 0;
+        }
+
+        TempDirectory tmp;
+        const auto program = fs::canonical(text_path(arguments.front()));
+        test_catalog(tmp.path());
+        test_result_protocol();
+        test_rust_identity(tmp.path());
+        test_process(tmp.path(), program);
+        test_worker_recovery(tmp.path(), program);
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+
+    return 0;
+}
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t **argv) {
+    std::vector<std::string> arguments;
+    arguments.reserve(argc);
+    for (int index = 0; index < argc; ++index) {
+        arguments.push_back(path_text(fs::path(argv[index])));
+    }
+    return test_main(arguments);
+}
+#else
+int main(int argc, char **argv) {
+    return test_main(std::vector<std::string>(argv, argv + argc));
+}
+#endif

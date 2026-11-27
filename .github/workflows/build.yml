@@ -1,0 +1,142 @@
+name: Build and release IDA Feeds
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: feeds-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-24.04
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+          - target: macos-x64
+            runner: macos-15-intel
+          - target: macos-arm64
+            runner: macos-15
+          - target: windows-x64
+            runner: windows-2025
+          - target: windows-arm64
+            runner: windows-11-arm
+    env:
+      PACKAGE_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build, test, and package with Debian 12
+        if: runner.os == 'Linux'
+        run: make "pkg-${PACKAGE_TARGET}" HCLI_PACKAGE=ON
+      - name: Build, test, and package on macOS
+        if: runner.os == 'macOS'
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+        run: |
+          if ! command -v ninja >/dev/null; then
+            brew install ninja
+          fi
+          cmake -DHCLI_PACKAGE=ON "-DPACKAGE_TARGET=${PACKAGE_TARGET}" \
+            -DBUILD_ROOT=build/release -P cmake/Package.cmake
+      - name: Build, test, and package on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake -DHCLI_PACKAGE=ON "-DPACKAGE_TARGET=$env:PACKAGE_TARGET" `
+            -DBUILD_ROOT=build/release -P cmake/Package.cmake
+      - name: Upload plugin ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ida-feeds-${{ matrix.target }}
+          path: build/release/${{ matrix.target }}/ida-feeds-${{ matrix.target }}.zip
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  validate:
+    name: Validate release packages
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: ida-feeds-*
+          path: dist
+          merge-multiple: true
+      - name: Validate package contents and release version
+        run: python3 scripts/validate-packages.py dist
+      - name: Lint plugin archives with HCLI
+        env:
+          NO_COLOR: "1"
+        run: |
+          python3 -m venv "$RUNNER_TEMP/feeds-hcli"
+          "$RUNNER_TEMP/feeds-hcli/bin/pip" install ida-hcli==0.26.3
+          for archive in dist/*.zip; do
+            report=$("$RUNNER_TEMP/feeds-hcli/bin/hcli" plugin lint "$archive" 2>&1)
+            printf '%s\n' "$report"
+            if grep -q '^Error' <<<"$report"; then
+              exit 1
+            fi
+          done
+      - name: Write release checksums
+        working-directory: dist
+        run: sha256sum ./*.zip > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: feeds-release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  release:
+    name: Publish GitHub release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: feeds-release
+          path: dist
+      - name: Publish validated packages
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum --check SHA256SUMS
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [[ "$draft" != true ]]; then
+              echo "::error::Release $TAG is already published"
+              exit 1
+            fi
+          else
+            gh release create "$TAG" --verify-tag --draft --generate-notes
+          fi
+          gh release upload "$TAG" ./*.zip SHA256SUMS --clobber
+          gh release edit "$TAG" --draft=false

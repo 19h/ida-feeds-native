@@ -1,0 +1,741 @@
+#include "ida_bridge.hpp"
+#include "catalog_model.hpp"
+#include "platform.hpp"
+#include "rust.hpp"
+
+#include <algorithm>
+#include <array>
+#include <memory>
+#include <stdexcept>
+#include <thread>
+
+#include <ida.hpp>
+#include <auto.hpp>
+#include <diskio.hpp>
+#include <funcs.hpp>
+#include <idp.hpp>
+#include <kernwin.hpp>
+#include <loader.hpp>
+#include <segment.hpp>
+#include <libfuncs.hpp>
+
+namespace feeds {
+namespace {
+const int module_anchor = 0;
+constexpr auto catalog_columns = 6;
+const int catalog_widths[catalog_columns] = {48 | CHCOL_PATH, 41, 9 | CHCOL_DEC, 10 | CHCOL_DEC,
+                                             10 | CHCOL_DEC,  24};
+const char *const catalog_headers[catalog_columns] = {"Signature",  "Library",   "Modules",
+                                                      "Recognized", "Functions", "State"};
+
+const int match_widths[] = {18 | CHCOL_HEX, 64 | CHCOL_FNAME};
+const char *const match_headers[] = {"Address", "Function"};
+
+class MatchView final : public chooser_t {
+public:
+    MatchView(std::string title, const std::vector<Match> &matches)
+        : chooser_t(0, 2, match_widths, match_headers, title.c_str()), matches_(matches) {}
+
+    size_t idaapi get_count() const override {
+        return matches_.size();
+    }
+    ea_t idaapi get_ea(size_t n) const override {
+        return matches_.at(n).address;
+    }
+    void idaapi get_row(qstrvec_t *out, int *, chooser_item_attrs_t *, size_t n) const override {
+        const auto &match = matches_.at(n);
+        (*out)[0].sprnt("%llX", static_cast<unsigned long long>(match.address));
+        (*out)[1] = match.name.c_str();
+    }
+
+private:
+    std::vector<Match> matches_;
+};
+
+enum class Operation { scan, probe, identify_rust, generate_rust };
+enum class Command { open, probe, apply, details, refresh, directory, matches_only, workers, rust, cancel };
+
+struct ActionDefinition {
+    Command command;
+    const char *name;
+    const char *label;
+    const char *shortcut = nullptr;
+};
+
+constexpr std::array actions{ActionDefinition{Command::open, "open", "Open IDA Feeds (Native)"},
+                             ActionDefinition{Command::probe, "probe", "Probe selected signatures", "Ctrl+P"},
+                             ActionDefinition{Command::apply, "apply", "Apply selected signatures"},
+                             ActionDefinition{Command::details, "details", "Show probe details"},
+                             ActionDefinition{Command::refresh, "rescan", "Rescan signature directory"},
+                             ActionDefinition{Command::directory, "directory", "Set signature directory"},
+                             ActionDefinition{Command::matches_only, "matches", "Show only matches"},
+                             ActionDefinition{Command::workers, "workers", "Set probe concurrency"},
+                             ActionDefinition{Command::rust, "rust", "Generate Rust signature"},
+                             ActionDefinition{Command::cancel, "cancel", "Cancel background job"}};
+
+struct Job {
+    explicit Job(Operation initial) : operation(initial) {}
+
+    Operation operation;
+    std::atomic_bool done{false};
+    std::string error;
+    fs::path root;
+    Catalog catalog;
+    RustIdentity identity;
+    std::vector<fs::path> paths;
+    ProbeBatch batch;
+    fs::path generated;
+};
+
+class Session;
+class CatalogView final : public chooser_multi_t {
+public:
+    CatalogView(Session &owner, const char *title);
+    size_t idaapi get_count() const override;
+    void idaapi get_row(qstrvec_t *, int *, chooser_item_attrs_t *, size_t) const override;
+    cbres_t idaapi enter(sizevec_t *) override;
+    cbres_t idaapi refresh(sizevec_t *) override;
+
+private:
+    Session &owner_;
+};
+
+class PopupAction final : public action_handler_t {
+public:
+    PopupAction(Session &owner, Command command) : owner_(owner), command_(command) {}
+
+    int idaapi activate(action_activation_ctx_t *) override;
+    action_state_t idaapi update(action_update_ctx_t *) override;
+
+private:
+    Session &owner_;
+    Command command_;
+};
+
+class Session final : public plugmod_t, private event_listener_t {
+public:
+    Session()
+        : root_(text_path(get_user_idadir()) / "sig"), db_(get_dbctx_id()),
+          title_(db_ <= 0 ? "IDA Feeds (Native)" : "IDA Feeds (Native) [" + std::to_string(db_) + "]"),
+          workers_(worker_count()) {
+        support_ = module_path(&module_anchor).parent_path() / "ida-feeds-support";
+        if (!hook_event_listener(HT_UI, this)) {
+            throw std::runtime_error("Cannot register IDA Feeds popup hook");
+        }
+    }
+
+    ~Session() override {
+        remove_event_listener(this);
+        thread_.request_stop();
+
+        if (timer_ != nullptr) {
+            unregister_timer(timer_);
+        }
+        if (widget_ != nullptr) {
+            close_widget(widget_, 0);
+        }
+        for (const auto &registered : registered_actions_) {
+            unregister_action(registered.name.c_str());
+        }
+
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    bool idaapi run(size_t) override {
+        try {
+            open();
+            return true;
+        } catch (const std::exception &error) {
+            msg("IDA Feeds: %s\n", error.what());
+            return false;
+        }
+    }
+
+    void register_actions() {
+        registered_actions_.reserve(actions.size());
+        const std::string prefix = db_ <= 0 ? "ida-feeds:" : "ida-feeds-" + std::to_string(db_) + ":";
+
+        for (const auto &action : actions) {
+            auto &registered = registered_actions_.emplace_back(RegisteredAction{
+                prefix + action.name, action.command, std::make_unique<PopupAction>(*this, action.command)});
+            auto desc = action_desc_t ACTION_DESC_LITERAL_PLUGMOD(registered.name.c_str(), action.label,
+                                                                  registered.handler.get(), this,
+                                                                  action.shortcut, nullptr, -1);
+
+            if (action.command != Command::apply) {
+                desc.flags |= ADF_NO_UNDO;
+            }
+            if (!register_action(desc)) {
+                const std::string name = registered.name;
+                registered_actions_.pop_back();
+                throw std::runtime_error("Cannot register action " + name);
+            }
+        }
+    }
+
+    std::size_t count() const {
+        return std::max<std::size_t>(model_.visible_count(), 1);
+    }
+
+    void row(qstrvec_t *out, size_t n) const {
+        const auto item = model_.row(n);
+        if (!item) {
+            (*out)[0] = path_text(root_).c_str();
+            (*out)[5] = matches_only_ && !model_.empty() ? "No matching signatures" : status_.c_str();
+            return;
+        }
+
+        (*out)[0] = item->label.c_str();
+        (*out)[1] = item->signature.title.c_str();
+        (*out)[2].sprnt("%u", item->signature.modules);
+
+        if (item->probe != nullptr && item->probe->modules) {
+            (*out)[3].sprnt("%d", *item->probe->modules);
+            (*out)[4].sprnt("%zu", item->probe->matches.size());
+        }
+
+        if (item->applied != nullptr) {
+            if (item->applied->applied) {
+                (*out)[3].sprnt("%d", item->applied->modules);
+            }
+            (*out)[5] = item->applied->applied ? "Applied" : "Queued";
+        } else if (item->signature.startup) {
+            (*out)[5] = "Startup";
+        } else if (item->probe != nullptr) {
+            (*out)[5] = item->probe->error.empty() ? "Probed" : "Probe failed";
+        } else {
+            (*out)[5] = "Available";
+        }
+    }
+
+    bool enabled(Command command, const sizevec_t &selection, TWidget *context = nullptr) const {
+        if (db_ != get_dbctx_id()) {
+            return false;
+        }
+        if (command == Command::open) {
+            return context == nullptr || get_widget_type(context) == BWN_SIGNS;
+        }
+        if (context != nullptr && context != widget_) {
+            return false;
+        }
+        if (command == Command::cancel) {
+            return job_ && !job_->done.load(std::memory_order_acquire);
+        }
+        if (command == Command::details) {
+            const auto item = selection.size() == 1 ? model_.row(selection.front()) : std::nullopt;
+            return item && item->probe != nullptr;
+        }
+        if (job_) {
+            return false;
+        }
+        if (command == Command::apply || command == Command::probe) {
+            return !selection.empty() && model_.visible_count() != 0 && auto_is_ok() && get_segm_qty() != 0;
+        }
+        return true;
+    }
+
+    void command(Command command, const sizevec_t &selection) {
+        if (!enabled(command, selection)) {
+            return;
+        }
+        try {
+            switch (command) {
+            case Command::open:
+                open();
+                break;
+            case Command::refresh:
+                scan(root_);
+                break;
+            case Command::directory: {
+                qstring input(path_text(root_).c_str());
+                if (ask_str(&input, HIST_DIR, "FLIRT signature directory")) {
+                    std::error_code error;
+                    auto candidate = fs::canonical(text_path(input.c_str()), error);
+                    if (error || !fs::is_directory(candidate)) {
+                        throw std::runtime_error("Invalid signature directory");
+                    }
+                    scan(std::move(candidate));
+                }
+                break;
+            }
+            case Command::workers: {
+                sval_t count = workers_;
+                if (ask_long(&count, "Parallel IDALib processes (1 to %u)", max_probe_workers)) {
+                    if (count < 1 || count > static_cast<sval_t>(max_probe_workers)) {
+                        throw std::runtime_error("Worker count must be from 1 to " +
+                                                 std::to_string(max_probe_workers));
+                    }
+                    workers_ = static_cast<unsigned>(count);
+                }
+                break;
+            }
+            case Command::matches_only:
+                matches_only_ = !matches_only_;
+                for (const auto &registered : registered_actions_) {
+                    if (registered.command == Command::matches_only) {
+                        update_action_label(registered.name.c_str(),
+                                            matches_only_ ? "Show all signatures" : "Show only matches");
+                    }
+                }
+                model_.set_matches_only(matches_only_);
+                refresh();
+                break;
+            case Command::cancel:
+                thread_.request_stop();
+                break;
+            case Command::details:
+                details(selection.front());
+                break;
+            case Command::probe:
+                probe(paths(selection));
+                break;
+            case Command::apply:
+                apply(paths(selection));
+                break;
+            case Command::rust:
+                identify();
+                break;
+            }
+        } catch (const std::exception &error) {
+            msg("IDA Feeds: %s\n", error.what());
+        }
+    }
+
+private:
+    struct RegisteredAction {
+        std::string name;
+        Command command;
+        std::unique_ptr<PopupAction> handler;
+    };
+
+    ssize_t idaapi on_event(ssize_t event, va_list args) noexcept override {
+        try {
+            if (event == ui_finish_populating_widget_popup && db_ == get_dbctx_id()) {
+                auto *widget = va_arg(args, TWidget *);
+                auto *popup = va_arg(args, TPopupMenu *);
+
+                if (widget != nullptr && get_widget_type(widget) == BWN_SIGNS) {
+                    for (const auto &registered : registered_actions_) {
+                        if (registered.command == Command::open) {
+                            attach_action_to_popup(widget, popup, registered.name.c_str());
+                        }
+                    }
+                }
+            } else if (event == ui_widget_invisible && va_arg(args, TWidget *) == widget_) {
+                widget_ = nullptr;
+            }
+        } catch (const std::exception &error) {
+            msg("IDA Feeds: %s\n", error.what());
+        }
+        return 0;
+    }
+
+    static int idaapi on_timer(void *data) noexcept {
+        auto &self = *static_cast<Session *>(data);
+        try {
+            self.poll();
+        } catch (const std::exception &error) {
+            msg("IDA Feeds: %s\n", error.what());
+        }
+        return 250;
+    }
+
+    void open() {
+        if (widget_ != nullptr) {
+            activate_widget(widget_, true);
+            return;
+        }
+        if (timer_ == nullptr) {
+            timer_ = register_timer(250, on_timer, this);
+        }
+        if (timer_ == nullptr) {
+            throw std::runtime_error("Cannot start GUI timer");
+        }
+        (new CatalogView(*this, title_.c_str()))->choose();
+        widget_ = find_widget(title_.c_str());
+        if (widget_ == nullptr) {
+            throw std::runtime_error("Cannot open the IDA Feeds chooser");
+        }
+
+        for (const auto &registered : registered_actions_) {
+            if (registered.command != Command::open) {
+                attach_action_to_popup(widget_, nullptr, registered.name.c_str());
+            }
+        }
+
+        if (!job_ && model_.empty()) {
+            scan(root_);
+        }
+    }
+
+    template <class Work> void start(std::shared_ptr<Job> job, Work work) {
+        thread_ = std::jthread([job, work = std::move(work)](std::stop_token stop) {
+            try {
+                work(*job, stop);
+                if (stop.stop_requested()) {
+                    job->error = "Cancelled";
+                }
+            } catch (const std::exception &error) {
+                job->error = error.what();
+            }
+            job->done.store(true, std::memory_order_release);
+        });
+        job_ = std::move(job);
+    }
+
+    void scan(fs::path root) {
+        const auto count = workers_;
+        auto job = std::make_shared<Job>(Operation::scan);
+        job->root = std::move(root);
+
+        start(job, [count](Job &result, std::stop_token stop) {
+            result.catalog = scan_catalog(result.root, count, stop);
+        });
+        status_ = "Scanning";
+        refresh();
+    }
+
+    void identify() {
+        if (identity_) {
+            generate(*identity_);
+            return;
+        }
+
+        qstring input_path;
+        getinf_str(&input_path, INF_INPUT_FILE_PATH);
+        const auto binary = text_path(input_path.c_str());
+        const auto tags = support_ / "rust-git-tags.json";
+        auto job = std::make_shared<Job>(Operation::identify_rust);
+
+        start(job, [binary, tags](Job &result, std::stop_token stop) {
+            result.identity = identify_rust(binary, tags, stop);
+        });
+    }
+
+    std::vector<fs::path> paths(const sizevec_t &selection) const {
+        std::vector<fs::path> result;
+        for (const auto index : selection) {
+            const auto item = model_.row(index);
+            if (item && !item->signature.startup && item->applied == nullptr) {
+                result.push_back(item->signature.path);
+            }
+        }
+        return result;
+    }
+
+    void probe(std::vector<fs::path> selection) {
+        if (selection.empty()) {
+            return;
+        }
+        const auto worker = executable_path(support_ / "ida-feeds-worker");
+        if (!fs::is_regular_file(worker)) {
+            throw std::runtime_error("Missing IDALib worker: " + path_text(worker));
+        }
+        prepare_bundled_executable(worker);
+
+        auto temp = std::make_shared<TempDirectory>();
+        const auto snapshot = temp->path() / "snapshot.i64";
+        if (!save_database(path_text(snapshot).c_str(), DBFL_TEMP)) {
+            throw std::runtime_error("IDA could not save a probe snapshot");
+        }
+        auto job = std::make_shared<Job>(Operation::probe);
+        job->paths = std::move(selection);
+        const auto count = workers_;
+        const auto runtime = text_path(idadir(nullptr));
+        printed_progress_ = 0;
+        msg("IDA Feeds: probing %zu signatures with up to %u IDALib processes\n", job->paths.size(), count);
+        start(job, [worker, temp, snapshot, count, runtime](Job &result, std::stop_token stop) {
+            probe_batch(worker, snapshot, result.paths, count, result.batch, stop, runtime);
+        });
+    }
+
+    void apply(const std::vector<fs::path> &selection) {
+        std::size_t queued = 0;
+        for (const auto &signature : selection) {
+            if (apply_signature(signature)) {
+                ++queued;
+            } else {
+                msg("IDA Feeds: refused %s\n", path_text(signature).c_str());
+            }
+        }
+        msg("IDA Feeds: queued %zu of %zu signatures\n", queued, selection.size());
+        mark_builtin_widget_by_id(BWN_SIGNS);
+        update_applied();
+    }
+
+    void details(size_t index) {
+        const auto item = model_.row(index);
+        if (!item || item->probe == nullptr) {
+            return;
+        }
+
+        const auto &entry = item->signature;
+        const auto &result = *item->probe;
+        if (!result.error.empty()) {
+            info("Probe failed for %s\n%s", path_text(entry.path).c_str(), result.error.c_str());
+        } else if (result.matches.empty()) {
+            info("%s\n%d recognized modules, no function addresses reported", path_text(entry.path).c_str(),
+                 result.modules.value_or(0));
+        } else {
+            const auto title = "FLIRT matches: " + path_text(entry.path.filename());
+            (new MatchView(title, result.matches))->choose();
+        }
+    }
+
+    std::string guess_target() const {
+        const bool arm = PH.id == PLFM_ARM;
+        const bool x86 = PH.id == PLFM_386;
+        const bool wide = inf_is_64bit();
+        if (inf_get_filetype() == f_MACHO && wide) {
+            if (arm) {
+                return "aarch64-apple-darwin";
+            }
+            if (x86) {
+                return "x86_64-apple-darwin";
+            }
+        }
+        if (inf_get_filetype() == f_ELF) {
+            if (arm && wide) {
+                return "aarch64-unknown-linux-gnu";
+            }
+            if (x86) {
+                return wide ? "x86_64-unknown-linux-gnu" : "i686-unknown-linux-gnu";
+            }
+        }
+        if (inf_get_filetype() == f_PE) {
+            if (arm && wide) {
+                return "aarch64-pc-windows-msvc";
+            }
+            if (x86) {
+                return wide ? "x86_64-pc-windows-msvc" : "i686-pc-windows-msvc";
+            }
+        }
+        return {};
+    }
+
+    void generate(const RustIdentity &identity) {
+        qstring version(identity.version.c_str());
+        if (!ask_str(&version, HIST_IDENT, "Rust release (major.minor.patch)")) {
+            return;
+        }
+        const auto guessed = guess_target();
+        qstring target(guessed.c_str());
+        if (!ask_str(&target, HIST_IDENT, "Rust target triple")) {
+            return;
+        }
+        qstring custom_flair;
+        const auto flair = qgetenv("IDA_FEEDS_FLAIR", &custom_flair)
+                               ? text_path(custom_flair.c_str())
+                               : text_path(idadir(nullptr)) / "tools" / "flair";
+        auto job = std::make_shared<Job>(Operation::generate_rust);
+        RustRequest request{version.c_str(), target.c_str(), identity.commit, flair, root_ / "rust"};
+        msg("IDA Feeds: generating Rust %s for %s\n", version.c_str(), target.c_str());
+        start(job, [request = std::move(request)](Job &result, std::stop_token stop) {
+            result.generated = generate_rust_signature(request, stop);
+        });
+    }
+
+    void poll() {
+        if (db_ != get_dbctx_id()) {
+            return;
+        }
+
+        if (job_ && job_->operation == Operation::probe) {
+            const auto completed = job_->batch.completed.load(std::memory_order_relaxed);
+            if (completed >= printed_progress_ + 25) {
+                printed_progress_ = completed;
+                msg("IDA Feeds: processed %zu/%zu signatures\n", completed, job_->paths.size());
+            }
+        }
+
+        if (job_ && job_->done.load(std::memory_order_acquire)) {
+            auto finished = std::move(job_);
+            complete(*finished);
+            refresh();
+        }
+
+        if (widget_ != nullptr && ++ticks_ % 4 == 0) {
+            update_applied();
+        }
+    }
+
+    void complete(Job &finished) {
+        if (finished.operation == Operation::probe &&
+            finished.batch.results.size() == finished.paths.size()) {
+            complete_probe(finished);
+        }
+
+        if (!finished.error.empty()) {
+            status_ = finished.error;
+            msg("IDA Feeds: %s\n", status_.c_str());
+            return;
+        }
+
+        switch (finished.operation) {
+        case Operation::scan: {
+            const auto count = finished.catalog.entries.size();
+            const auto rejected = finished.catalog.rejected;
+            const auto unreadable = finished.catalog.unreadable;
+
+            model_.replace(std::move(finished.catalog), finished.root);
+            root_ = std::move(finished.root);
+            status_ = "No signatures";
+            msg("IDA Feeds: %zu signatures, %zu rejected headers, %zu traversal errors in %s\n", count,
+                rejected, unreadable, path_text(root_).c_str());
+            break;
+        }
+        case Operation::probe:
+            break;
+        case Operation::identify_rust:
+            identity_ = std::move(finished.identity);
+            if (widget_ != nullptr) {
+                generate(*identity_);
+            }
+            break;
+        case Operation::generate_rust:
+            msg("IDA Feeds: generated %s\n", path_text(finished.generated).c_str());
+            scan(root_);
+            break;
+        }
+    }
+
+    void complete_probe(Job &finished) {
+        std::size_t failures = 0;
+        std::size_t cancelled = 0;
+
+        for (std::size_t i = 0; i < finished.paths.size(); ++i) {
+            auto &result = finished.batch.results[i];
+            if (result.error == "Cancelled") {
+                ++cancelled;
+                continue;
+            }
+
+            failures += !result.error.empty();
+            model_.record_probe(std::move(finished.paths[i]), std::move(result));
+        }
+
+        model_.rebuild_visible();
+        msg("IDA Feeds: %zu signatures, %zu failures, %zu cancelled\n", finished.paths.size(), failures,
+            cancelled);
+    }
+
+    void update_applied() {
+        AppliedSignatures current;
+        const int count = get_idasgn_qty();
+        for (int i = 0; i < count; ++i) {
+            qstring name;
+            const auto modules = get_idasgn_desc(&name, nullptr, i);
+            if (modules < 0 || name.empty()) {
+                continue;
+            }
+            auto path = text_path(name.c_str());
+            if (!path.is_absolute()) {
+                qstring resolved;
+                if (!get_idasgn_path_by_short_name(&resolved, name.c_str())) {
+                    continue;
+                }
+                path = text_path(resolved.c_str());
+            }
+            std::error_code error;
+            auto canonical = fs::canonical(path, error);
+            if (!error) {
+                const bool applied = calc_idasgn_state(i) == IDASGN_APPLIED;
+                current.insert_or_assign(std::move(canonical), AppliedSignature{applied, modules});
+            }
+        }
+
+        if (model_.set_applied(std::move(current))) {
+            refresh();
+        }
+    }
+
+    void refresh() const {
+        if (widget_ != nullptr) {
+            refresh_chooser(title_.c_str());
+        }
+    }
+
+    friend class CatalogView;
+    fs::path root_;
+    fs::path support_;
+    ssize_t db_;
+    std::string title_;
+    unsigned workers_;
+    CatalogModel model_;
+    std::optional<RustIdentity> identity_;
+    std::vector<RegisteredAction> registered_actions_;
+    std::string status_ = "Scanning";
+    std::shared_ptr<Job> job_;
+    std::jthread thread_;
+    TWidget *widget_ = nullptr;
+    qtimer_t timer_ = nullptr;
+    std::size_t printed_progress_ = 0;
+    unsigned ticks_ = 0;
+    bool matches_only_ = false;
+};
+
+CatalogView::CatalogView(Session &owner, const char *title)
+    : chooser_multi_t(CH_CAN_REFRESH | CH_QFTYP_NORMAL, catalog_columns, catalog_widths, catalog_headers,
+                      title),
+      owner_(owner) {}
+size_t idaapi CatalogView::get_count() const {
+    return owner_.count();
+}
+void idaapi CatalogView::get_row(qstrvec_t *out, int *, chooser_item_attrs_t *, size_t n) const {
+    owner_.row(out, n);
+}
+chooser_base_t::cbres_t idaapi CatalogView::enter(sizevec_t *selection) {
+    owner_.command(Command::details, *selection);
+    return NOTHING_CHANGED;
+}
+chooser_base_t::cbres_t idaapi CatalogView::refresh(sizevec_t *) {
+    return ALL_CHANGED;
+}
+
+int idaapi PopupAction::activate(action_activation_ctx_t *context) {
+    if (!owner_.enabled(command_, context->chooser_selection, context->widget)) {
+        return 0;
+    }
+
+    owner_.command(command_, context->chooser_selection);
+    return 1;
+}
+
+action_state_t idaapi PopupAction::update(action_update_ctx_t *context) {
+    return owner_.enabled(command_, context->chooser_selection, context->widget) ? AST_ENABLE : AST_DISABLE;
+}
+
+plugmod_t *idaapi initialize() {
+    if (!is_idaq()) {
+        return nullptr;
+    }
+    try {
+        auto session = std::make_unique<Session>();
+        session->register_actions();
+        return session.release();
+    } catch (const std::exception &error) {
+        msg("IDA Feeds: %s\n", error.what());
+        return nullptr;
+    }
+}
+} // namespace
+} // namespace feeds
+
+#ifdef _WIN32
+__declspec(dllexport)
+#else
+__attribute__((visibility("default")))
+#endif
+plugin_t PLUGIN = {
+    IDP_INTERFACE_VERSION,
+    PLUGIN_MULTI | PLUGIN_FIX,
+    feeds::initialize,
+    nullptr,
+    nullptr,
+    "Native FLIRT signature catalog, isolated probing, application and Rust generation",
+    nullptr,
+    "IDA Feeds (Native)",
+    "Ctrl-Shift-F9",
+};
