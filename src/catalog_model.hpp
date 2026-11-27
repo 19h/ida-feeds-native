@@ -42,6 +42,9 @@ struct DatabaseRevision {
 struct ProbeSelection {
     std::vector<fs::path> paths;
     std::size_t reused = 0;
+    std::size_t already_applied = 0;
+    std::size_t already_queued = 0;
+    std::size_t startup = 0;
 };
 
 struct ApplicationBatch {

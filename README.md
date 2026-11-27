@@ -144,8 +144,11 @@ IDA's built-in column sorting, multi-selection, and quick filtering.
   counts unique addresses reported by IDA's match callback. Enter opens the
   selected result. Enter again on a matched address jumps to it. Repeated
   probes reuse successful results for the current database revision and
-  unchanged signature files. Rescanning the signature directory clears the
-  probe results.
+  unchanged signature files. The Output window reports how many selected
+  signatures will be probed, reused, or skipped because IDA has already applied
+  or queued them or because they are startup signatures. **Applied** means IDA
+  finished processing that signature and can accompany a recognized count of
+  zero. Rescanning the signature directory clears the probe results.
 - **Apply covering signatures** chooses a smaller set of signatures that
   collectively reported every distinct address-and-name match in the selected
   current probes. It keeps the earliest signature for addresses with competing
@@ -174,8 +177,9 @@ IDA's built-in column sorting, multi-selection, and quick filtering.
   and lists stable releases, current `nightly` and `beta` channels, and dated
   nightlies and betas. If the index is unavailable, it falls back to the last
   fetched list or the bundled stable tags. You can also enter an exact version
-  or a channel date such as `nightly-2026-11-26`. The target dropdown lists
-  triples supported by the generator. IDA Feeds downloads the published
+  or a channel date such as `nightly-2026-11-26`. After you choose a version,
+  the target dropdown lists the `rust-std` archives advertised by its manifest
+  that have a corresponding FLAIR parser. IDA Feeds downloads the selected
   `rust-std` archive for the selected version and target, checks its SHA-256
   against the distribution manifest, invokes FLAIR, and publishes the compressed
   signature under `rust/` in the active catalog. Set `IDA_FEEDS_FLAIR` for a

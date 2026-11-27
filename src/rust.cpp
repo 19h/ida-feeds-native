@@ -80,13 +80,29 @@ bool valid_archive_date(std::string_view date) {
            (std::chrono::year(static_cast<int>(*year)) / *month / *day).ok();
 }
 
-std::string pat_tool(std::string_view target) {
-    const auto found = std::ranges::find(rust_targets, target, &RustTarget::triple);
-    if (found == rust_targets.end()) {
-        throw std::runtime_error("Unsupported Rust target: " + std::string(target));
+std::string_view pat_tool(std::string_view target) {
+    const auto separator = target.find('-');
+    if (separator == target.npos || target.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-."sv) != target.npos) {
+        return {};
+    }
+    const auto arch = target.substr(0, separator);
+    const bool x86 = arch == "x86_64" || arch == "i586" || arch == "i686";
+    const bool arm64 = arch == "aarch64" || arch == "aarch64_be" || arch == "arm64ec";
+
+    if (target.find("-apple-") != target.npos) {
+        return x86 || arm64 || arch.starts_with("arm") ? "pmacho"sv : ""sv;
+    }
+    if (target.find("-windows-") != target.npos || target.ends_with("-uefi")) {
+        return x86 || arm64 || arch.starts_with("thumb") ? "pcf"sv : ""sv;
     }
 
-    return std::string(found->pattern_tool);
+    constexpr std::array elf_prefixes{"arm"sv, "thumb"sv, "mips"sv, "powerpc"sv, "riscv"sv, "sparc"sv};
+    if (x86 || arm64 || arch == "s390x" || std::ranges::any_of(elf_prefixes, [arch](auto prefix) {
+            return arch.starts_with(prefix);
+        })) {
+        return "pelf"sv;
+    }
+    return {};
 }
 
 void checked(const std::vector<std::string> &args, const fs::path &log, std::stop_token stop) {
@@ -107,71 +123,91 @@ void download(const std::string &url, const fs::path &output, const fs::path &lo
             log, stop);
 }
 
-struct Manifest {
-    std::string commit, url, hash, xz_url, xz_hash;
+struct ArchiveEntry {
+    std::string url;
+    std::string hash;
+    std::string xz_url;
+    std::string xz_hash;
+    bool available = false;
 };
 
-Manifest parse_manifest(const fs::path &path, const std::string &target) {
+} // namespace
+
+RustDistribution parse_rust_distribution(const fs::path &path, std::string version) {
     // Read the scalar fields from the two rustup v2 tables used by this workflow.
     std::ifstream input(path);
     if (!input) {
         throw std::runtime_error("Cannot open Rust channel manifest");
     }
-    const auto table = "[pkg.rust-std.target." + target + "]";
-    const auto quoted = "[pkg.rust-std.target.\"" + target + "\"]";
-    enum class Section { other, compiler, stdlib };
-    auto section = Section::other;
-    Manifest manifest;
+    constexpr auto prefix = "[pkg.rust-std.target."sv;
+    RustDistribution distribution{std::move(version), {}, {}};
+    std::map<std::string, ArchiveEntry, std::less<>> entries;
+    ArchiveEntry *entry = nullptr;
+    bool compiler = false;
     std::string line;
     while (std::getline(input, line)) {
         const auto text = trim(line);
         if (text.starts_with('[')) {
-            section = text == "[pkg.rustc]"             ? Section::compiler
-                      : text == table || text == quoted ? Section::stdlib
-                                                        : Section::other;
+            compiler = text == "[pkg.rustc]";
+            entry = nullptr;
+            if (text.starts_with(prefix) && text.ends_with(']')) {
+                auto target = text.substr(prefix.size(), text.size() - prefix.size() - 1);
+                if (target.size() >= 2 && target.front() == '"' && target.back() == '"') {
+                    target = target.substr(1, target.size() - 2);
+                }
+                if (!pat_tool(target).empty()) {
+                    entry = &entries[std::string(target)];
+                }
+            }
             continue;
         }
         const auto equals = text.find('=');
-        if (equals == text.npos || section == Section::other) {
+        if (equals == text.npos || (!compiler && entry == nullptr)) {
             continue;
         }
         const auto key = trim(text.substr(0, equals));
         auto value = trim(text.substr(equals + 1));
+        if (entry != nullptr && key == "available") {
+            entry->available = value == "true";
+            continue;
+        }
         if (value.size() < 2 || value.front() != '"' || value.back() != '"') {
             continue;
         }
         value = value.substr(1, value.size() - 2);
-        if (section == Section::compiler && key == "git_commit_hash") {
-            manifest.commit = lowercase(std::string(value));
+        if (compiler && key == "git_commit_hash") {
+            distribution.commit = lowercase(std::string(value));
         }
-        if (section == Section::stdlib) {
+        if (entry != nullptr) {
             if (key == "url") {
-                manifest.url = value;
-            }
-            if (key == "hash") {
-                manifest.hash = value;
-            }
-            if (key == "xz_url") {
-                manifest.xz_url = value;
-            }
-            if (key == "xz_hash") {
-                manifest.xz_hash = value;
+                entry->url = value;
+            } else if (key == "hash") {
+                entry->hash = value;
+            } else if (key == "xz_url") {
+                entry->xz_url = value;
+            } else if (key == "xz_hash") {
+                entry->xz_hash = value;
             }
         }
     }
-    if (!manifest.xz_url.empty()) {
-        manifest.url = std::move(manifest.xz_url);
-        manifest.hash = std::move(manifest.xz_hash);
-    }
-    if (!is_hex(manifest.commit, 40)) {
+    if (!is_hex(distribution.commit, 40)) {
         throw std::runtime_error("Rust distribution manifest has no full compiler commit");
     }
-    if (!is_hex(manifest.hash, 64) || manifest.url.empty()) {
-        throw std::runtime_error("Manifest has no complete rust-std entry for " + target);
+
+    for (auto &[target, archive] : entries) {
+        if (!archive.available) {
+            continue;
+        }
+        if (archive.xz_url.starts_with(rust_dist) && is_hex(archive.xz_hash, 64)) {
+            distribution.archives.push_back({target, std::move(archive.xz_url), std::move(archive.xz_hash)});
+        } else if (archive.url.starts_with(rust_dist) && is_hex(archive.hash, 64)) {
+            distribution.archives.push_back({target, std::move(archive.url), std::move(archive.hash)});
+        }
     }
-    return manifest;
+    return distribution;
 }
 
+namespace {
 std::string release_for_commit(const fs::path &tags, const std::string &commit) {
     if (commit.empty()) {
         return {};
@@ -199,25 +235,38 @@ std::string release_for_commit(const fs::path &tags, const std::string &commit) 
     return {};
 }
 
-void omit_collisions(const fs::path &path) {
+bool omit_collisions(const fs::path &path, std::string &previous) {
     std::ifstream input(path);
     if (!input) {
         throw std::runtime_error("sigmake failed without a collision file");
     }
-    const auto replacement = path.parent_path() / "filtered.exc";
-    std::ofstream output(replacement);
+
+    std::string exclusions;
     std::string line;
     while (std::getline(input, line)) {
         if (!line.starts_with(';')) {
-            output << line << '\n';
+            exclusions += line;
+            exclusions += '\n';
         }
     }
-    output.close();
-    if (!input.eof() || !output) {
-        throw std::runtime_error("Cannot rewrite sigmake collision file");
+    if (!input.eof()) {
+        throw std::runtime_error("Cannot read sigmake collision file");
+    }
+    if (exclusions == previous) {
+        return false;
     }
     input.close();
+
+    const auto replacement = path.parent_path() / "filtered.exc";
+    std::ofstream output(replacement);
+    output << exclusions;
+    output.close();
+    if (!output) {
+        throw std::runtime_error("Cannot rewrite sigmake collision file");
+    }
     fs::rename(replacement, path);
+    previous = std::move(exclusions);
+    return true;
 }
 } // namespace
 
@@ -380,12 +429,40 @@ RustIdentity identify_rust(const fs::path &binary, const fs::path &tags, std::st
     return result;
 }
 
+RustDistribution fetch_rust_distribution(std::string version, std::stop_token stop) {
+    const auto url = rust_manifest_url(version);
+    const TempDirectory staging;
+    const auto manifest = staging.path() / "manifest.toml";
+    download(url, manifest, staging.path() / "curl.log", stop, "5000000");
+    return parse_rust_distribution(manifest, std::move(version));
+}
+
 fs::path generate_rust_signature(const RustRequest &request, std::stop_token stop) {
-    const auto manifest_url = rust_manifest_url(request.version);
+    return generate_rust_signature(request, fetch_rust_distribution(request.version, stop), stop);
+}
+
+fs::path generate_rust_signature(const RustRequest &request, const RustDistribution &distribution,
+                                 std::stop_token stop) {
+    if (!is_hex(distribution.commit, 40)) {
+        throw std::runtime_error("Rust distribution manifest has no full compiler commit");
+    }
     if (!request.commit.empty() && !is_hex(request.commit, 40)) {
         throw std::runtime_error("Invalid rustc commit");
     }
-    const auto pat = fs::absolute(executable_path(request.flair / pat_tool(request.target)));
+    if (distribution.version != request.version) {
+        throw std::runtime_error("Rust distribution version does not match the requested toolchain");
+    }
+    if (!request.commit.empty() && lowercase(request.commit) != distribution.commit) {
+        throw std::runtime_error("The Rust toolchain does not match the detected compiler commit");
+    }
+
+    const auto archive_info = std::ranges::find(distribution.archives, request.target, &RustArchive::target);
+    const auto parser = pat_tool(request.target);
+    if (archive_info == distribution.archives.end() || parser.empty()) {
+        throw std::runtime_error("No supported rust-std archive for " + request.version + " and " + request.target);
+    }
+
+    const auto pat = fs::absolute(executable_path(request.flair / parser));
     const auto sigmake = fs::absolute(executable_path(request.flair / "sigmake"));
     const auto zipsig = fs::absolute(executable_path(request.flair / "zipsig"));
     for (const auto &tool : {pat, sigmake, zipsig}) {
@@ -398,22 +475,16 @@ fs::path generate_rust_signature(const RustRequest &request, std::stop_token sto
     TempDirectory staging(fs::absolute(request.output));
     const auto root = staging.path();
     const auto log = root / "tool.log";
-    const auto manifest_path = root / "manifest.toml";
     const auto archive = root / "rust-std.tar";
-    download(manifest_url, manifest_path, log, stop, "5000000");
-    const auto manifest = parse_manifest(manifest_path, request.target);
-    if (!request.commit.empty() && lowercase(request.commit) != manifest.commit) {
-        throw std::runtime_error("The Rust toolchain does not match the detected compiler commit");
-    }
 
-    const auto stem = "rust-autosig-" + manifest.commit + "-" + request.target;
+    const auto stem = "rust-autosig-" + distribution.commit + "-" + request.target;
     const auto destination = fs::absolute(request.output) / (stem + ".sig");
     if (read_signature(destination)) {
         return destination;
     }
 
-    download(manifest.url, archive, log, stop, "536870912");
-    if (lowercase(archive_sha256(archive, log, stop)) != lowercase(manifest.hash)) {
+    download(archive_info->url, archive, log, stop, "536870912");
+    if (lowercase(archive_sha256(archive, log, stop)) != lowercase(archive_info->sha256)) {
         throw std::runtime_error("Rust archive SHA-256 does not match the manifest");
     }
 
@@ -443,14 +514,21 @@ fs::path generate_rust_signature(const RustRequest &request, std::stop_token sto
     const auto signature = root / (stem + ".sig");
     args = {path_text(sigmake), "-nRust " + request.version + " " + request.target, path_text(pattern),
             path_text(signature)};
-    if (run_process(args, log, stop) != 0) {
-        const auto collisions = root / (stem + ".exc");
-        if (!fs::exists(collisions)) {
+    const auto collisions = root / (stem + ".exc");
+    constexpr unsigned max_collision_passes = 16;
+    std::string previous_exclusions;
+
+    // Sigmake can append more collisions after processing the existing exclusions.
+    for (unsigned pass = 0; run_process(args, log, stop) != 0; ++pass) {
+        if (stop.stop_requested()) {
+            throw std::runtime_error("Cancelled");
+        }
+        if (pass == max_collision_passes || !fs::exists(collisions) ||
+            !omit_collisions(collisions, previous_exclusions)) {
             throw std::runtime_error("sigmake failed: " + tail(log));
         }
-        omit_collisions(collisions);
-        checked(args, log, stop);
     }
+
     checked({path_text(zipsig), path_text(signature)}, log, stop);
     if (!read_signature(signature)) {
         throw std::runtime_error("FLAIR did not produce a readable signature");

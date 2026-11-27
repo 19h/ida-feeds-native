@@ -115,9 +115,10 @@ void test_application_batch(const fs::path &root) {
     const auto failed = root / "failed.sig";
     const auto unprobed = root / "unprobed.sig";
     const auto applied = root / "applied.sig";
+    const auto queued = root / "queued.sig";
     const auto startup = root / "startup.sig";
-    const std::array files{miss, stale, changed, matched, failed, unprobed, applied, startup};
-    const std::array<std::size_t, 8> selection{0, 1, 2, 3, 4, 5, 6, 7};
+    const std::array files{miss, stale, changed, matched, failed, unprobed, applied, queued, startup};
+    const std::array<std::size_t, 9> selection{0, 1, 2, 3, 4, 5, 6, 7, 8};
     const DatabaseRevision revision{2, 1};
 
     Catalog catalog;
@@ -133,12 +134,14 @@ void test_application_batch(const fs::path &root) {
     model.record_probe(changed, {0, {}, {}}, revision, signature_stamp(changed));
     model.record_probe(matched, {0, {{0x100, "match"}}, {}, {0x80}}, revision, signature_stamp(matched));
     model.record_probe(failed, {0, {}, "Probe failed"}, revision, signature_stamp(failed));
-    model.set_applied({{applied, {true, 1}}});
+    model.set_applied({{applied, {true, 0}}, {queued, {false, 0}}});
     write_file(changed, "updated signature");
 
     const auto warm_probe = model.probe_selection(selection, revision);
     require(warm_probe.reused == 2 && warm_probe.paths == std::vector{stale, changed, failed, unprobed},
             "Repeated probes must reuse current results and retry stale or failed selections");
+    require(warm_probe.already_applied == 1 && warm_probe.already_queued == 1 && warm_probe.startup == 1,
+            "Probe selection must account for applied, queued, and startup signatures separately");
 
     const auto cached = model.application_batch(selection, revision);
     const std::vector expected_cached{stale, changed, matched, failed, unprobed};
@@ -245,6 +248,38 @@ void test_rust_distribution(const fs::path &root) {
     }
 }
 
+void test_rust_distribution_targets(const fs::path &root) {
+    const auto manifest = root / "channel-rust.toml";
+    const std::string commit(40, 'a');
+    const std::string hash(64, 'b');
+    const std::string base = "https://static.rust-lang.org/dist/";
+
+    std::string contents = "[pkg.rustc]\ngit_commit_hash = \"" + commit + "\"\n";
+    contents += "[pkg.rust-std.target.x86_64-unknown-linux-musl]\navailable = true\n";
+    contents += "url = \"" + base + "musl.tar.gz\"\nhash = \"" + hash + "\"\n";
+    contents += "xz_url = \"" + base + "musl.tar.xz\"\nxz_hash = \"" + hash + "\"\n";
+    contents += "[pkg.rust-std.target.\"thumbv8m.main-none-eabi\"]\navailable = true\n";
+    contents += "url = \"" + base + "thumb.tar.gz\"\nhash = \"" + hash + "\"\n";
+    contents += "[pkg.rust-std.target.aarch64-apple-ios]\navailable = false\n";
+    contents += "url = \"" + base + "ios.tar.gz\"\nhash = \"" + hash + "\"\n";
+    contents += "[pkg.rust-std.target.wasm32-wasip1]\navailable = true\n";
+    contents += "url = \"" + base + "wasm.tar.gz\"\nhash = \"" + hash + "\"\n";
+    contents += "[pkg.rust-std.target.aarch64-linux-android]\navailable = true\n";
+    contents += "url = \"https://example.org/foreign.tar.gz\"\nhash = \"" + hash + "\"\n";
+    write_file(manifest, contents);
+
+    const auto distribution = parse_rust_distribution(manifest, "1.100.0");
+    require(distribution.version == "1.100.0" && distribution.commit == commit,
+            "Rust manifest must retain toolchain identity");
+    require(distribution.archives.size() == 2, "Only published archives with a supported parser belong in the list");
+    require(distribution.archives[0].target == "thumbv8m.main-none-eabi" &&
+                distribution.archives[0].url == base + "thumb.tar.gz",
+            "Rust manifest must read quoted targets and gzip archives");
+    require(distribution.archives[1].target == "x86_64-unknown-linux-musl" &&
+                distribution.archives[1].url == base + "musl.tar.xz" && distribution.archives[1].sha256 == hash,
+            "Rust manifest must prefer the published xz archive and its digest");
+}
+
 void test_process(const fs::path &root, const fs::path &program) {
 #ifndef _WIN32
     const auto worker = root / "extracted-worker";
@@ -342,6 +377,7 @@ static int test_main(std::span<const std::string> arguments) {
         test_rust_identity(tmp.path());
         test_rust_releases(tmp.path());
         test_rust_distribution(tmp.path());
+        test_rust_distribution_targets(tmp.path());
         test_process(tmp.path(), program);
         test_worker_recovery(tmp.path(), program);
     } catch (const std::exception &error) {

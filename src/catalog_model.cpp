@@ -95,7 +95,16 @@ ProbeSelection CatalogModel::probe_selection(std::span<const std::size_t> select
         }
 
         const auto &signature = catalog_.entries[visible_[index]];
-        if (signature.startup || applied_.contains(signature.path)) {
+        if (const auto existing = applied_.find(signature.path); existing != applied_.end()) {
+            if (existing->second.applied) {
+                ++result.already_applied;
+            } else {
+                ++result.already_queued;
+            }
+            continue;
+        }
+        if (signature.startup) {
+            ++result.startup;
             continue;
         }
 

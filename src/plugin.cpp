@@ -53,7 +53,7 @@ private:
     std::vector<Match> matches_;
 };
 
-enum class Operation { scan, probe, identify_rust, generate_rust };
+enum class Operation { scan, probe, identify_rust, load_rust_targets, generate_rust };
 enum class Command {
     open,
     probe,
@@ -106,6 +106,7 @@ struct Job {
     fs::path root;
     Catalog catalog;
     RustIdentity identity;
+    RustDistribution rust_distribution;
     std::vector<std::string> rust_versions;
     bool rust_index_refreshed = false;
     std::vector<fs::path> paths;
@@ -499,7 +500,7 @@ private:
 
     void identify() {
         if (identity_ && std::chrono::steady_clock::now() < rust_index_refresh_) {
-            generate(*identity_);
+            select_rust_version(*identity_);
             return;
         }
 
@@ -525,9 +526,14 @@ private:
     }
 
     void probe(ProbeSelection selection) {
-        if (selection.reused != 0) {
-            msg("IDA Feeds: reused %zu current probe results\n", selection.reused);
-        }
+        const auto pending = selection.paths.size();
+        const auto selected = pending + selection.reused + selection.already_applied +
+                              selection.already_queued + selection.startup;
+        msg("IDA Feeds: %zu selected, %zu to probe, %zu cached, %zu already applied, %zu already queued, "
+            "%zu startup\n",
+            selected, pending, selection.reused, selection.already_applied, selection.already_queued,
+            selection.startup);
+
         if (selection.paths.empty()) {
             return;
         }
@@ -549,7 +555,7 @@ private:
         const auto count = workers_;
         const auto runtime = text_path(idadir(nullptr));
         printed_progress_ = 0;
-        msg("IDA Feeds: probing %zu signatures with up to %u IDALib processes\n", job->paths.size(), count);
+        msg("IDA Feeds: probing with up to %u IDALib processes\n", count);
         start(job, [worker, temp, snapshot, count, runtime](Job &result, std::stop_token stop) {
             result.stamps.reserve(result.paths.size());
             for (const auto &path : result.paths) {
@@ -653,14 +659,14 @@ private:
         return {};
     }
 
-    void generate(const RustIdentity &identity) {
+    void select_rust_version(const RustIdentity &identity, const char *previous = nullptr) {
         constexpr char form[] =
+            "BUTTON YES Next\n"
             "Generate Rust signature\n\n\n"
-            "<Rust version or channel:b:24:26::>\n"
-            "<Rust target triple:b:0:40::>\n";
+            "<Rust version or channel:b:24:32::>\n";
 
         qstrvec_t release_choices;
-        qstring version(identity.version.c_str());
+        qstring version(previous != nullptr ? previous : identity.version.c_str());
         auto first = rust_versions_.begin();
         if (first != rust_versions_.end() && !first->empty() && first->front() >= '0' && first->front() <= '9') {
             release_choices.emplace_back(first->c_str());
@@ -674,20 +680,46 @@ private:
         for (; first != rust_versions_.end(); ++first) {
             release_choices.emplace_back(first->c_str());
         }
+        if (ask_form(form, &release_choices, &version) != ASKBTN_YES) {
+            return;
+        }
+
+        auto job = std::make_shared<Job>(Operation::load_rust_targets);
+        msg("IDA Feeds: loading targets for Rust %s\n", version.c_str());
+        start(job, [version = std::string(version.c_str())](Job &result, std::stop_token stop) {
+            result.rust_distribution = fetch_rust_distribution(version, stop);
+        });
+    }
+
+    void select_rust_target(const RustIdentity &identity, RustDistribution distribution) {
+        if (distribution.archives.empty()) {
+            msg("IDA Feeds: Rust %s publishes no rust-std archives supported by FLAIR\n",
+                distribution.version.c_str());
+            return;
+        }
+
+        const auto form = "BUTTON YES Generate\nBUTTON NO Back\n"
+                          "Generate Rust signature\n\n\nRust " +
+                          distribution.version + "\n\n<Rust target triple:b:0:75::>\n";
 
         const auto guessed = guess_target();
         qstrvec_t target_choices;
         target_choices.emplace_back("Select a target");
         int target_index = 0;
-        for (const auto &target : rust_targets) {
-            if (target.triple == guessed) {
+        for (const auto &archive : distribution.archives) {
+            if (archive.target == guessed) {
                 target_index = static_cast<int>(target_choices.size());
             }
-            target_choices.emplace_back(target.triple.data());
+            target_choices.emplace_back(archive.target.c_str());
         }
 
         do {
-            if (ask_form(form, &release_choices, &version, &target_choices, &target_index) != 1) {
+            const auto choice = ask_form(form.c_str(), &target_choices, &target_index);
+            if (choice == ASKBTN_NO) {
+                select_rust_version(identity, distribution.version.c_str());
+                return;
+            }
+            if (choice != ASKBTN_YES) {
                 return;
             }
             if (target_index <= 0) {
@@ -701,10 +733,11 @@ private:
                                ? text_path(custom_flair.c_str())
                                : text_path(idadir(nullptr)) / "tools" / "flair";
         auto job = std::make_shared<Job>(Operation::generate_rust);
-        RustRequest request{version.c_str(), target.c_str(), identity.commit, flair, root_ / "rust"};
-        msg("IDA Feeds: generating Rust %s for %s\n", version.c_str(), target.c_str());
-        start(job, [request = std::move(request)](Job &result, std::stop_token stop) {
-            result.generated = generate_rust_signature(request, stop);
+        RustRequest request{distribution.version, target.c_str(), identity.commit, flair, root_ / "rust"};
+        msg("IDA Feeds: generating Rust %s for %s\n", request.version.c_str(), request.target.c_str());
+        start(job, [request = std::move(request), distribution = std::move(distribution)](
+                       Job &result, std::stop_token stop) {
+            result.generated = generate_rust_signature(request, distribution, stop);
         });
     }
 
@@ -767,7 +800,12 @@ private:
             rust_index_refresh_ = std::chrono::steady_clock::now() +
                                   (finished.rust_index_refreshed ? std::chrono::minutes(10) : std::chrono::minutes(1));
             if (widget_ != nullptr) {
-                generate(*identity_);
+                select_rust_version(*identity_);
+            }
+            break;
+        case Operation::load_rust_targets:
+            if (widget_ != nullptr && identity_) {
+                select_rust_target(*identity_, std::move(finished.rust_distribution));
             }
             break;
         case Operation::generate_rust:
@@ -778,6 +816,7 @@ private:
     }
 
     void complete_probe(Job &finished) {
+        std::size_t matched = 0;
         std::size_t failures = 0;
         std::size_t cancelled = 0;
 
@@ -788,14 +827,19 @@ private:
                 continue;
             }
 
-            failures += !result.error.empty();
+            if (!result.error.empty()) {
+                ++failures;
+            } else if (result.modules.value_or(0) > 0 || !result.matches.empty()) {
+                ++matched;
+            }
             model_.record_probe(std::move(finished.paths[i]), std::move(result), finished.revision,
                                 finished.stamps[i]);
         }
 
         model_.rebuild_visible();
-        msg("IDA Feeds: %zu signatures, %zu failures, %zu cancelled\n", finished.paths.size(), failures,
-            cancelled);
+        const auto unmatched = finished.paths.size() - matched - failures - cancelled;
+        msg("IDA Feeds: probe finished, %zu with matches, %zu with no matches, %zu failed, %zu cancelled\n",
+            matched, unmatched, failures, cancelled);
     }
 
     void update_applied() {
