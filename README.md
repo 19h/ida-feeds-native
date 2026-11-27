@@ -1,8 +1,9 @@
 # IDA Feeds (Native)
 
-A C++23 FLIRT signature manager for IDA. It indexes signature headers in
-parallel, probes them against isolated copies of the current IDB, applies selected
-signatures, and generates signatures for Rust standard libraries.
+A C++23 FLIRT signature manager for IDA. It indexes existing FLIRT signature
+collections in parallel, probes signatures against isolated copies of the
+current IDB, and applies selected signatures. It can also generate signatures
+from Rust standard library archives.
 
 ## Platform support
 
