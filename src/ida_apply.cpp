@@ -6,6 +6,7 @@
 #include <chrono>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 #include <ida.hpp>
 #include <auto.hpp>
@@ -25,9 +26,9 @@ struct AnalysisPause {
     const bool was_enabled;
 };
 
-class SignatureLoadNoticeFilter final : private event_listener_t {
+class SignatureApplicationUi final : private event_listener_t {
 public:
-    SignatureLoadNoticeFilter() : database_(get_dbctx_id()) {
+    explicit SignatureApplicationUi(bool quiet) : database_(get_dbctx_id()), quiet_(quiet) {
         if (!hook_event_listener(HT_UI, this, nullptr)) {
             throw std::runtime_error("Cannot manage FLIRT loading notices");
         }
@@ -35,7 +36,17 @@ public:
 
 private:
     ssize_t idaapi on_event(ssize_t event, va_list args) noexcept override {
-        if (event != ui_mbox || !is_main_thread() || get_dbctx_id() != database_) {
+        if ((event != ui_mbox && !(quiet_ && event == ui_msg)) || !is_main_thread() ||
+            get_dbctx_id() != database_) {
+            return 0;
+        }
+
+        if (event == ui_msg) {
+            const auto *format = va_arg(args, const char *);
+            if (format != nullptr) {
+                const std::string_view message(format);
+                return message == "Plan  FLIRT signature: %s\n" || message == "Using FLIRT signature: %s\n";
+            }
             return 0;
         }
 
@@ -57,20 +68,22 @@ private:
         return 0;
     }
 
-    ssize_t database_;
+    const ssize_t database_;
+    const bool quiet_;
     unsigned suppressed_depth_ = 0;
 };
 
 class ApplicationProgress final : private event_listener_t {
 public:
-    explicit ApplicationProgress(std::size_t total) {
+    ApplicationProgress(std::size_t total, bool restricted)
+        : database_(get_dbctx_id()), restricted_(restricted) {
         entries_.reserve(total);
         if (!hook_event_listener(HT_IDB, this, nullptr)) {
             throw std::runtime_error("Cannot monitor FLIRT application");
         }
 
         clr_cancelled();
-        show_wait_box("Queuing signatures 0 / %zu...", total);
+        show_wait_box("NODELAY\nQueuing signatures 0 / %zu...", total);
     }
 
     ~ApplicationProgress() override {
@@ -78,12 +91,24 @@ public:
         hide_wait_box();
     }
 
-    void track_new_entries(int from) {
+    void queue(const fs::path &signature, std::span<const std::uint64_t> candidates,
+               ApplicationResult &result) {
+        const int from = get_idasgn_qty();
+        if (!apply_signature(signature)) {
+            ++result.refused;
+            msg("IDA Feeds: refused %s\n", path_text(signature).c_str());
+        }
+
         const int end = get_idasgn_qty();
+        if (end != from + 1) {
+            // Some IDA versions automatically queue a legacy sibling as well.
+            candidates = {};
+        }
+
         for (int index = from; index < end; ++index) {
             qstring name;
             if (get_idasgn_desc(&name, nullptr, index) >= 0 && !name.empty()) {
-                entries_.push_back({index, std::move(name)});
+                entries_.push_back({index, std::move(name), candidates});
             }
         }
     }
@@ -97,15 +122,22 @@ public:
         }
     }
 
-    bool drain() {
+    bool drain(ApplicationResult &result) {
         if (entries_.empty()) {
             return true;
         }
 
-        const SignatureLoadNoticeFilter filter;
         applying_ = true;
-        replace_wait_box("Applying signatures 0 / %zu...", entries_.size());
-        const bool finished = !user_cancelled() && auto_wait();
+        {
+            const AnalysisPause pause;
+            show_applying(0);
+            if (user_cancelled()) {
+                applying_ = false;
+                return false;
+            }
+        }
+
+        const bool finished = restricted_ ? drain_candidates(result) : auto_wait();
         applying_ = false;
         return finished;
     }
@@ -137,54 +169,115 @@ private:
     struct QueueEntry {
         int index;
         qstring name;
+        std::span<const std::uint64_t> candidates;
     };
 
+    bool drain_candidates(ApplicationResult &result) {
+        while (auto_make_step(0, BADADDR)) {
+            const auto *entry = std::exchange(loaded_, nullptr);
+            if (entry != nullptr && !entry->candidates.empty()) {
+                restrict_scan(*entry, result);
+            }
+
+            // Yield to the Cancel button without letting IDA's idle loop
+            // consume the next signature before its candidate list is installed.
+            const AnalysisPause pause;
+            if (entry != nullptr && progress_due()) {
+                show_applying(static_cast<std::size_t>(entry - entries_.data()));
+            }
+            if (user_cancelled()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void show_applying(std::size_t completed) {
+        replace_wait_box("NODELAY\nApplying signatures %zu / %zu...", completed, entries_.size());
+        last_update_ = std::chrono::steady_clock::now();
+    }
+
+    bool progress_due() const {
+        using namespace std::chrono_literals;
+        return std::chrono::steady_clock::now() - last_update_ >= 75ms;
+    }
+
+    static void restrict_scan(const QueueEntry &entry, ApplicationResult &result) {
+        const auto first = inf_get_min_ea();
+        const auto last = inf_get_max_ea();
+        const auto candidates = entry.candidates;
+
+        // The load notification precedes IDA seeding AU_LIBF with the whole
+        // database. Replace that seed only after the load step has returned.
+        if (entry.index != get_current_idasgn() || peek_auto_queue(0, AU_LIBF) != first ||
+            candidates.front() < first || candidates.back() >= last) {
+            return;
+        }
+
+        auto_unmark(first, last, AU_LIBF);
+        for (const auto address : candidates) {
+            auto_mark(address, AU_LIBF);
+        }
+
+        ++result.restricted_scans;
+        result.candidate_addresses += candidates.size();
+    }
+
     ssize_t idaapi on_event(ssize_t event, va_list) noexcept override {
-        if (applying_ && event == idb_event::idasgn_loaded) {
+        if (applying_ && event == idb_event::idasgn_loaded && get_dbctx_id() == database_) {
             const int current = get_current_idasgn();
             const auto boundary = std::ranges::lower_bound(entries_, current, {}, &QueueEntry::index);
-            const auto completed = static_cast<std::size_t>(boundary - entries_.begin());
-            replace_wait_box("Applying signatures %zu / %zu...", completed, entries_.size());
+            if (restricted_ && boundary != entries_.end() && boundary->index == current) {
+                loaded_ = &*boundary;
+            } else if (!restricted_ && progress_due()) {
+                const auto completed = static_cast<std::size_t>(boundary - entries_.begin());
+                show_applying(completed);
+            }
         }
 
         return 0;
     }
 
     std::vector<QueueEntry> entries_;
+    const ssize_t database_;
+    const bool restricted_;
     std::chrono::steady_clock::time_point last_update_{};
+    const QueueEntry *loaded_ = nullptr;
     bool applying_ = false;
 };
 
 } // namespace
 
-ApplicationResult apply_signatures(std::span<const fs::path> signatures) {
+ApplicationResult apply_signatures(const ApplicationBatch &batch) {
     ApplicationResult result;
-    if (signatures.empty()) {
+    if (batch.paths.empty()) {
         return result;
     }
 
-    ApplicationProgress progress(signatures.size());
+    const auto total = batch.paths.size();
+    const bool restricted = !batch.candidates.empty();
+    const SignatureApplicationUi ui(restricted);
+    ApplicationProgress progress(total, restricted);
     std::size_t attempted = 0;
     {
         const AnalysisPause pause;
-        for (const auto &signature : signatures) {
+        for (const auto &signature : batch.paths) {
             if (user_cancelled()) {
                 result.cancelled = true;
                 break;
             }
 
-            const int first_new = get_idasgn_qty();
-            if (!apply_signature(signature)) {
-                ++result.refused;
-                msg("IDA Feeds: refused %s\n", path_text(signature).c_str());
-            }
-            progress.track_new_entries(first_new);
-            progress.show_queuing(++attempted, signatures.size());
+            const auto cached = batch.candidates.find(signature);
+            const auto candidates = cached != batch.candidates.end()
+                                        ? std::span<const std::uint64_t>(cached->second)
+                                        : std::span<const std::uint64_t>{};
+            progress.queue(signature, candidates, result);
+            progress.show_queuing(++attempted, total);
         }
     }
 
-    result.unqueued = signatures.size() - attempted;
-    result.cancelled = result.cancelled || user_cancelled() || !progress.drain();
+    result.unqueued = total - attempted;
+    result.cancelled = result.cancelled || !progress.drain(result);
     result.completed = progress.completed();
     if (result.cancelled) {
         result.removed = progress.remove_pending();

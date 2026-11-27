@@ -86,16 +86,24 @@ void test_catalog(const fs::path &root) {
 }
 
 void test_result_protocol() {
-    const ProbeResult original{3, {{0x123456789, "spaces \"quotes\" and\nnewline"}}, ""};
+    const ProbeResult original{3, {{0x123456789, "spaces \"quotes\" and\nnewline"}}, "", {0x1000, 0x2000}};
     std::stringstream stream;
-    write_result(stream, original);
-    const auto copy = read_result(stream);
+    write_result(stream, original, ProbeResultFormat::matches_and_candidates);
+    const auto copy = read_result(stream, ProbeResultFormat::matches_and_candidates);
 
     require(copy.modules == original.modules && copy.error.empty() && copy.matches.size() == 1,
             "Probe result round trip failed");
     require(copy.matches[0].address == original.matches[0].address &&
                 copy.matches[0].name == original.matches[0].name,
             "Probe match round trip failed");
+    require(copy.candidates == original.candidates, "Probe candidates round trip failed");
+
+    std::stringstream legacy;
+    write_result(legacy, original);
+    const auto legacy_copy = read_result(legacy, ProbeResultFormat::matches_and_candidates);
+    require(legacy_copy.modules == original.modules && legacy_copy.matches.size() == 1 &&
+                legacy_copy.candidates.empty(),
+            "Legacy probe results must stay available for full scans");
 }
 
 void test_application_batch(const fs::path &root) {
@@ -122,15 +130,21 @@ void test_application_batch(const fs::path &root) {
     model.record_probe(miss, {0, {}, {}}, revision, signature_stamp(miss));
     model.record_probe(stale, {0, {}, {}}, {1, 1}, signature_stamp(stale));
     model.record_probe(changed, {0, {}, {}}, revision, signature_stamp(changed));
-    model.record_probe(matched, {0, {{0x100, "match"}}, {}}, revision, signature_stamp(matched));
+    model.record_probe(matched, {0, {{0x100, "match"}}, {}, {0x80}}, revision, signature_stamp(matched));
     model.record_probe(failed, {0, {}, "Probe failed"}, revision, signature_stamp(failed));
     model.set_applied({{applied, {true, 1}}});
     write_file(changed, "updated signature");
 
     const auto cached = model.application_batch(selection, revision);
     const std::vector expected_cached{stale, changed, matched, failed, unprobed};
-    require(cached.skipped_no_match == 1 && cached.paths == expected_cached,
+    require(cached.skipped_no_match == 1 && cached.paths == expected_cached && cached.candidates.empty(),
             "Cached apply must skip only successful, current, unchanged zero-match probes");
+
+    const auto fast = model.application_batch(selection, revision, ApplicationScope::probed_addresses);
+    require(fast.paths == std::vector{matched} && fast.skipped_no_match == 1 &&
+                fast.skipped_without_addresses == 4 &&
+                fast.candidates.at(matched) == std::vector<std::uint64_t>{0x80},
+            "Fast apply must use current module starts and omit missing, stale or failed probe results");
 
     const auto full = model.application_batch(selection, std::nullopt);
     const std::vector expected_full{miss, stale, changed, matched, failed, unprobed};
@@ -204,7 +218,7 @@ int mock_worker(const fs::path &job_list, const fs::path &result_dir) {
         const auto pending = result_dir / "pending";
         {
             std::ofstream output(pending);
-            write_result(output, {1, {{0x100, path}}, {}});
+            write_result(output, {1, {{0x100, path}}, {}}, ProbeResultFormat::matches_and_candidates);
         }
         fs::rename(pending, result_dir / std::to_string(index++));
     }

@@ -13,6 +13,68 @@
 
 namespace feeds {
 namespace {
+class CandidateCollector final : public event_listener_t {
+public:
+    CandidateCollector() : show_auto_(inf_show_auto()) {
+        if (hook_event_listener(HT_IDP, this, nullptr)) {
+            if (!show_auto_) {
+                inf_set_show_auto(true);
+            }
+            collecting_ = inf_show_auto();
+        }
+    }
+
+    ~CandidateCollector() override {
+        unhook_event_listener(HT_IDP, this);
+        if (!show_auto_ && inf_show_auto()) {
+            inf_set_show_auto(false);
+        }
+    }
+
+    std::vector<std::uint64_t> take_candidates() {
+        if (!collecting_) {
+            return {};
+        }
+
+        std::ranges::sort(addresses_);
+        const auto duplicates = std::ranges::unique(addresses_);
+        addresses_.erase(duplicates.begin(), duplicates.end());
+        return std::move(addresses_);
+    }
+
+private:
+    ssize_t idaapi on_event(ssize_t event, va_list) noexcept override {
+        if (!collecting_ || event != processor_t::ev_adjust_libfunc_ea) {
+            return 0;
+        }
+
+        auto_display_t current;
+        // A FLIRT module can name several addresses. Save the scheduler
+        // address that triggered the match, before offsets and hotpatch
+        // adjustments turn it into one or more named addresses.
+        if (get_auto_display(&current) && current.ea != BADADDR &&
+            (current.type == AU_LIBF || current.type == AU_LBF2 || current.type == AU_LBF3) &&
+            current.type == get_auto_state() && (addresses_.empty() || addresses_.back() != current.ea)) {
+            if (addresses_.size() == max_probe_addresses) {
+                collecting_ = false;
+                return 0;
+            }
+
+            try {
+                addresses_.push_back(current.ea);
+            } catch (...) {
+                addresses_.clear();
+                collecting_ = false;
+            }
+        }
+        return 0;
+    }
+
+    const bool show_auto_;
+    bool collecting_ = false;
+    std::vector<std::uint64_t> addresses_;
+};
+
 class MatchCollector final : public event_listener_t {
 public:
     MatchCollector() {
@@ -64,6 +126,7 @@ ProbeResult probe_signature(const fs::path &signature) {
         return result;
     }
     MatchCollector collector;
+    CandidateCollector candidates;
     const int index = get_idasgn_qty();
     if (!apply_signature(signature)) {
         result.error = "IDA refused the signature";
@@ -88,6 +151,9 @@ ProbeResult probe_signature(const fs::path &signature) {
         result.matches.push_back({address, std::move(name)});
     }
     std::ranges::sort(result.matches, {}, &Match::address);
+    if (!result.matches.empty() && get_idasgn_qty() == index + 1) {
+        result.candidates = candidates.take_candidates();
+    }
     return result;
 }
 } // namespace feeds

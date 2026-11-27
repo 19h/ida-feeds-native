@@ -42,7 +42,11 @@ struct DatabaseRevision {
 struct ApplicationBatch {
     std::vector<fs::path> paths;
     std::size_t skipped_no_match = 0;
+    std::size_t skipped_without_addresses = 0;
+    std::unordered_map<fs::path, std::vector<std::uint64_t>> candidates;
 };
+
+enum class ApplicationScope { scan_signatures, probed_addresses };
 
 class CatalogModel {
 public:
@@ -54,7 +58,8 @@ public:
     void rebuild_visible();
 
     ApplicationBatch application_batch(std::span<const std::size_t> selection,
-                                       std::optional<DatabaseRevision> revision) const;
+                                       std::optional<DatabaseRevision> revision,
+                                       ApplicationScope scope = ApplicationScope::scan_signatures) const;
     std::optional<CatalogRow> row(std::size_t n) const;
     std::size_t visible_count() const;
     bool empty() const;

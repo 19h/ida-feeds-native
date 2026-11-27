@@ -56,6 +56,7 @@ enum class Operation { scan, probe, identify_rust, generate_rust };
 enum class Command {
     open,
     probe,
+    apply_probed,
     apply,
     apply_full,
     details,
@@ -77,6 +78,7 @@ struct ActionDefinition {
 constexpr std::array actions{
     ActionDefinition{Command::open, "open", "Open IDA Feeds (Native)"},
     ActionDefinition{Command::probe, "probe", "Probe selected signatures", "Ctrl+P"},
+    ActionDefinition{Command::apply_probed, "apply-probed", "Apply probed matches (fast)"},
     ActionDefinition{Command::apply, "apply", "Apply selected signatures"},
     ActionDefinition{Command::apply_full, "apply-full", "Apply selected signatures (full scan)"},
     ActionDefinition{Command::details, "details", "Show probe details"},
@@ -86,6 +88,10 @@ constexpr std::array actions{
     ActionDefinition{Command::workers, "workers", "Set probe concurrency"},
     ActionDefinition{Command::rust, "rust", "Generate Rust signature"},
     ActionDefinition{Command::cancel, "cancel", "Cancel background job"}};
+
+constexpr bool is_apply_command(Command command) {
+    return command == Command::apply_probed || command == Command::apply || command == Command::apply_full;
+}
 
 struct Job {
     explicit Job(Operation initial) : operation(initial) {}
@@ -238,7 +244,7 @@ public:
                                                                   registered.handler.get(), this,
                                                                   action.shortcut, nullptr, -1);
 
-            if (action.command != Command::apply && action.command != Command::apply_full) {
+            if (!is_apply_command(action.command)) {
                 desc.flags |= ADF_NO_UNDO;
             }
             if (!register_action(desc)) {
@@ -304,12 +310,10 @@ public:
         if (job_) {
             return false;
         }
-        if (command == Command::apply || command == Command::apply_full) {
-            if (!is_auto_enabled()) {
-                return false;
-            }
+        if (is_apply_command(command) && !is_auto_enabled()) {
+            return false;
         }
-        if (command == Command::apply || command == Command::apply_full || command == Command::probe) {
+        if (is_apply_command(command) || command == Command::probe) {
             return !selection.empty() && model_.visible_count() != 0 && auto_is_ok() && get_segm_qty() != 0;
         }
         return true;
@@ -369,6 +373,10 @@ public:
                 break;
             case Command::probe:
                 probe(model_.application_batch({selection.begin(), selection.size()}, std::nullopt).paths);
+                break;
+            case Command::apply_probed:
+                apply(model_.application_batch({selection.begin(), selection.size()}, revision_.current(),
+                                               ApplicationScope::probed_addresses));
                 break;
             case Command::apply:
                 apply(model_.application_batch({selection.begin(), selection.size()}, revision_.current()));
@@ -531,7 +539,8 @@ private:
 
     void apply(const ApplicationBatch &batch) {
         if (batch.paths.empty()) {
-            msg("IDA Feeds: no signatures to apply, skipped %zu cached misses\n", batch.skipped_no_match);
+            msg("IDA Feeds: no signatures to apply, %zu cached misses, %zu without current probe addresses\n",
+                batch.skipped_no_match, batch.skipped_without_addresses);
             return;
         }
 
@@ -544,9 +553,17 @@ private:
 
         applying_ = true;
         revision_.invalidate();
-        const auto result = apply_signatures(batch.paths);
+        const auto result = apply_signatures(batch);
         msg("IDA Feeds: processed %zu, refused %zu, skipped %zu cached misses\n", result.completed,
             result.refused, batch.skipped_no_match);
+        if (result.restricted_scans != 0) {
+            msg("IDA Feeds: used %zu probe addresses across %zu FLIRT passes\n", result.candidate_addresses,
+                result.restricted_scans);
+        }
+        if (batch.skipped_without_addresses != 0) {
+            msg("IDA Feeds: skipped %zu signatures without current probe addresses\n",
+                batch.skipped_without_addresses);
+        }
         if (result.cancelled) {
             msg("IDA Feeds: application cancelled, removed %zu pending signatures, left %zu unqueued\n",
                 result.removed, result.unqueued);

@@ -67,7 +67,8 @@ void CatalogModel::rebuild_visible() {
 }
 
 ApplicationBatch CatalogModel::application_batch(std::span<const std::size_t> selection,
-                                                 std::optional<DatabaseRevision> revision) const {
+                                                 std::optional<DatabaseRevision> revision,
+                                                 ApplicationScope scope) const {
     ApplicationBatch batch;
     batch.paths.reserve(selection.size());
 
@@ -81,16 +82,26 @@ ApplicationBatch CatalogModel::application_batch(std::span<const std::size_t> se
             continue;
         }
 
+        const ProbeResult *current = nullptr;
         const auto probe = probes_.find(signature.path);
         if (revision && probe != probes_.end()) {
             const auto &cached = probe->second;
-            const auto &result = cached.result;
+            if (cached.revision == *revision && cached.result.error.empty() && cached.stamp &&
+                cached.stamp == signature_stamp(signature.path)) {
+                current = &cached.result;
+            }
+        }
 
-            if (cached.revision == *revision && result.error.empty() && result.modules == 0 &&
-                result.matches.empty() && cached.stamp && cached.stamp == signature_stamp(signature.path)) {
-                ++batch.skipped_no_match;
+        if (current != nullptr && current->modules == 0 && current->matches.empty()) {
+            ++batch.skipped_no_match;
+            continue;
+        }
+        if (scope == ApplicationScope::probed_addresses) {
+            if (current == nullptr || current->candidates.empty()) {
+                ++batch.skipped_without_addresses;
                 continue;
             }
+            batch.candidates.emplace(signature.path, current->candidates);
         }
 
         batch.paths.push_back(signature.path);

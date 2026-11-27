@@ -157,7 +157,7 @@ int probe_worker(const char *snapshot, const char *manifest, const char *result_
         const auto pending = results / "pending";
         {
             std::ofstream output(pending);
-            feeds::write_result(output, result);
+            write_result(output, result, ProbeResultFormat::matches_and_candidates);
             output.close();
             if (!output) {
                 throw std::runtime_error("Cannot flush probe result");

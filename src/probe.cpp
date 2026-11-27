@@ -8,7 +8,7 @@
 #include <thread>
 
 namespace feeds {
-void write_result(std::ostream &output, const ProbeResult &result) {
+void write_result(std::ostream &output, const ProbeResult &result, ProbeResultFormat format) {
     output << result.modules.value_or(-1) << ' ' << std::quoted(result.error) << ' ' << result.matches.size()
            << '\n';
 
@@ -16,17 +16,25 @@ void write_result(std::ostream &output, const ProbeResult &result) {
         output << match.address << ' ' << std::quoted(match.name) << '\n';
     }
 
+    if (format == ProbeResultFormat::matches_and_candidates) {
+        output << result.candidates.size() << '\n';
+        for (const auto address : result.candidates) {
+            output << address << '\n';
+        }
+    }
+
     if (!output) {
         throw std::runtime_error("Cannot write probe result");
     }
 }
 
-ProbeResult read_result(std::istream &input) {
+ProbeResult read_result(std::istream &input, ProbeResultFormat format) {
     ProbeResult result;
     int modules;
     std::size_t count;
 
-    if (!(input >> modules >> std::quoted(result.error) >> count) || modules < -1 || count > 1'000'000) {
+    if (!(input >> modules >> std::quoted(result.error) >> count) || modules < -1 ||
+        count > max_probe_addresses) {
         throw std::runtime_error("Invalid probe result");
     }
 
@@ -42,6 +50,27 @@ ProbeResult read_result(std::istream &input) {
         }
 
         result.matches.push_back(std::move(match));
+    }
+
+    if (format == ProbeResultFormat::matches_and_candidates) {
+        input >> std::ws;
+        if (input.eof()) {
+            return result;
+        }
+
+        if (!(input >> count) || count > max_probe_addresses) {
+            throw std::runtime_error("Invalid probe candidate count");
+        }
+
+        result.candidates.resize(count);
+        for (auto &address : result.candidates) {
+            if (!(input >> address)) {
+                throw std::runtime_error("Truncated probe candidates");
+            }
+        }
+        if (!std::ranges::is_sorted(result.candidates)) {
+            throw std::runtime_error("Unsorted probe candidates");
+        }
     }
 
     return result;
@@ -90,7 +119,7 @@ WorkerExit run_worker(const fs::path &worker, const fs::path &snapshot, std::spa
             }
 
             std::ifstream input(path);
-            batch.results[indices[completed]] = read_result(input);
+            batch.results[indices[completed]] = read_result(input, ProbeResultFormat::matches_and_candidates);
             batch.completed.fetch_add(1, std::memory_order_relaxed);
             ++completed;
         }
