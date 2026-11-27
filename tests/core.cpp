@@ -1,4 +1,5 @@
 #include "catalog.hpp"
+#include "catalog_model.hpp"
 #include "platform.hpp"
 #include "probe.hpp"
 #include "rust.hpp"
@@ -95,6 +96,50 @@ void test_result_protocol() {
     require(copy.matches[0].address == original.matches[0].address &&
                 copy.matches[0].name == original.matches[0].name,
             "Probe match round trip failed");
+}
+
+void test_application_batch(const fs::path &root) {
+    const auto miss = root / "miss.sig";
+    const auto stale = root / "stale.sig";
+    const auto changed = root / "changed.sig";
+    const auto matched = root / "matched.sig";
+    const auto failed = root / "failed.sig";
+    const auto unprobed = root / "unprobed.sig";
+    const auto applied = root / "applied.sig";
+    const auto startup = root / "startup.sig";
+    const std::array files{miss, stale, changed, matched, failed, unprobed, applied, startup};
+    const std::array<std::size_t, 8> selection{0, 1, 2, 3, 4, 5, 6, 7};
+    const DatabaseRevision revision{2, 1};
+
+    Catalog catalog;
+    for (const auto &path : files) {
+        write_file(path, "signature");
+        catalog.entries.push_back({path, {}, 0, 0, 0, 0, path == startup});
+    }
+
+    CatalogModel model;
+    model.replace(std::move(catalog), root);
+    model.record_probe(miss, {0, {}, {}}, revision, signature_stamp(miss));
+    model.record_probe(stale, {0, {}, {}}, {1, 1}, signature_stamp(stale));
+    model.record_probe(changed, {0, {}, {}}, revision, signature_stamp(changed));
+    model.record_probe(matched, {0, {{0x100, "match"}}, {}}, revision, signature_stamp(matched));
+    model.record_probe(failed, {0, {}, "Probe failed"}, revision, signature_stamp(failed));
+    model.set_applied({{applied, {true, 1}}});
+    write_file(changed, "updated signature");
+
+    const auto cached = model.application_batch(selection, revision);
+    const std::vector expected_cached{stale, changed, matched, failed, unprobed};
+    require(cached.skipped_no_match == 1 && cached.paths == expected_cached,
+            "Cached apply must skip only successful, current, unchanged zero-match probes");
+
+    const auto full = model.application_batch(selection, std::nullopt);
+    const std::vector expected_full{miss, stale, changed, matched, failed, unprobed};
+    require(full.skipped_no_match == 0 && full.paths == expected_full,
+            "Full apply must bypass the probe cache and preserve selection order");
+
+    const auto changed_database = model.application_batch(selection, DatabaseRevision{2, 2});
+    require(changed_database.skipped_no_match == 0 && changed_database.paths == expected_full,
+            "Database changes must invalidate cached misses");
 }
 
 void test_rust_identity(const fs::path &root) {
@@ -201,6 +246,7 @@ static int test_main(std::span<const std::string> arguments) {
         const auto program = fs::canonical(text_path(arguments.front()));
         test_catalog(tmp.path());
         test_result_protocol();
+        test_application_batch(tmp.path());
         test_rust_identity(tmp.path());
         test_process(tmp.path(), program);
         test_worker_recovery(tmp.path(), program);

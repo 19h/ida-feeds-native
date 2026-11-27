@@ -143,9 +143,14 @@ IDA's built-in column sorting, multi-selection, and quick filtering.
   snapshot. **Recognized** reports IDA's recognized-module count. **Functions**
   counts unique addresses reported by IDA's match callback. Enter opens the
   selected result. Enter again on a matched address jumps to it.
-- **Apply selected signatures** schedules the selection in the active IDB. The
-  chooser reflects the IDB's queue and applied state. Use IDA's Undo action when
-  undo is enabled for the database.
+- **Apply selected signatures** queues the selection in one action. It skips
+  successful zero-match probes while the database revision and signature file
+  metadata still match the probe. IDA scans the remaining signatures in queue
+  order. The apply dialog shows live progress. **Cancel** removes signatures
+  still waiting in this batch. The signature already in progress may finish.
+- **Apply selected signatures (full scan)** bypasses the probe cache. Use it
+  when one signature may unlock matches in another through names or references.
+  Both apply actions support IDA's Undo when undo is enabled for the database.
 - **Generate Rust signature** detects embedded compiler identity when present and
   prompts for a stable release and target triple. It downloads the official
   `rust-std` archive, checks its SHA-256 against the release manifest, invokes
@@ -187,8 +192,9 @@ auditing the results against fresh IDALib state.
 ## Implementation
 
 `catalog` performs cycle-safe discovery and bounded parallel header reads.
-`catalog_model` owns the filtered rows and caches path labels. `ida` owns IDA's
-FLIRT calls and match hooks. `process` owns subprocess launch, cancellation,
+`catalog_model` owns the filtered rows, path labels, and probe cache. `ida`
+owns FLIRT calls and match hooks. `ida_apply` controls the application queue,
+progress dialog, and cancellation. `process` owns subprocess launch, cancellation,
 timeouts, and reaping. `probe` and `worker` coordinate private snapshots and
 result publication. `rust` handles compiler detection, release resolution, and
 FLAIR. `platform` handles native paths, defaults, hashing, and snapshot

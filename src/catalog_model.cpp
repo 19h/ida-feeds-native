@@ -3,6 +3,21 @@
 
 namespace feeds {
 
+std::optional<SignatureStamp> signature_stamp(const fs::path &path) {
+    std::error_code error;
+    const auto modified = fs::last_write_time(path, error);
+    if (error) {
+        return {};
+    }
+
+    const auto size = fs::file_size(path, error);
+    if (error) {
+        return {};
+    }
+
+    return SignatureStamp{modified, size};
+}
+
 void CatalogModel::replace(Catalog catalog, const fs::path &root) {
     std::vector<std::string> labels;
     labels.reserve(catalog.entries.size());
@@ -19,8 +34,9 @@ void CatalogModel::replace(Catalog catalog, const fs::path &root) {
     rebuild_visible();
 }
 
-void CatalogModel::record_probe(fs::path path, ProbeResult result) {
-    probes_.insert_or_assign(std::move(path), std::move(result));
+void CatalogModel::record_probe(fs::path path, ProbeResult result, DatabaseRevision revision,
+                                std::optional<SignatureStamp> stamp) {
+    probes_.insert_or_assign(std::move(path), CachedProbe{std::move(result), revision, stamp});
 }
 
 bool CatalogModel::set_applied(AppliedSignatures applied) {
@@ -50,6 +66,39 @@ void CatalogModel::rebuild_visible() {
     }
 }
 
+ApplicationBatch CatalogModel::application_batch(std::span<const std::size_t> selection,
+                                                 std::optional<DatabaseRevision> revision) const {
+    ApplicationBatch batch;
+    batch.paths.reserve(selection.size());
+
+    for (const auto index : selection) {
+        if (index >= visible_.size()) {
+            continue;
+        }
+
+        const auto &signature = catalog_.entries[visible_[index]];
+        if (signature.startup || applied_.contains(signature.path)) {
+            continue;
+        }
+
+        const auto probe = probes_.find(signature.path);
+        if (revision && probe != probes_.end()) {
+            const auto &cached = probe->second;
+            const auto &result = cached.result;
+
+            if (cached.revision == *revision && result.error.empty() && result.modules == 0 &&
+                result.matches.empty() && cached.stamp && cached.stamp == signature_stamp(signature.path)) {
+                ++batch.skipped_no_match;
+                continue;
+            }
+        }
+
+        batch.paths.push_back(signature.path);
+    }
+
+    return batch;
+}
+
 std::optional<CatalogRow> CatalogModel::row(std::size_t n) const {
     if (n >= visible_.size()) {
         return {};
@@ -61,7 +110,7 @@ std::optional<CatalogRow> CatalogModel::row(std::size_t n) const {
     const auto probe = probes_.find(signature.path);
 
     return CatalogRow{signature, labels_[index], applied != applied_.end() ? &applied->second : nullptr,
-                      probe != probes_.end() ? &probe->second : nullptr};
+                      probe != probes_.end() ? &probe->second.result : nullptr};
 }
 
 std::size_t CatalogModel::visible_count() const {
@@ -80,7 +129,7 @@ bool CatalogModel::matches(const fs::path &path) const {
 
     const auto probe = probes_.find(path);
     return probe != probes_.end() &&
-           (probe->second.modules.value_or(0) > 0 || !probe->second.matches.empty());
+           (probe->second.result.modules.value_or(0) > 0 || !probe->second.result.matches.empty());
 }
 
 } // namespace feeds

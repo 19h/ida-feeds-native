@@ -2,6 +2,7 @@
 
 #include "probe.hpp"
 
+#include <span>
 #include <unordered_map>
 
 namespace feeds {
@@ -22,25 +23,55 @@ struct CatalogRow {
     const ProbeResult *probe;
 };
 
+struct SignatureStamp {
+    fs::file_time_type modified;
+    std::uintmax_t size;
+
+    bool operator==(const SignatureStamp &) const = default;
+};
+
+std::optional<SignatureStamp> signature_stamp(const fs::path &path);
+
+struct DatabaseRevision {
+    std::uint64_t analysis;
+    std::uint32_t changes;
+
+    bool operator==(const DatabaseRevision &) const = default;
+};
+
+struct ApplicationBatch {
+    std::vector<fs::path> paths;
+    std::size_t skipped_no_match = 0;
+};
+
 class CatalogModel {
 public:
     void replace(Catalog catalog, const fs::path &root);
-    void record_probe(fs::path path, ProbeResult result);
+    void record_probe(fs::path path, ProbeResult result, DatabaseRevision revision,
+                      std::optional<SignatureStamp> stamp);
     bool set_applied(AppliedSignatures applied);
     void set_matches_only(bool matches_only);
     void rebuild_visible();
 
+    ApplicationBatch application_batch(std::span<const std::size_t> selection,
+                                       std::optional<DatabaseRevision> revision) const;
     std::optional<CatalogRow> row(std::size_t n) const;
     std::size_t visible_count() const;
     bool empty() const;
 
 private:
+    struct CachedProbe {
+        ProbeResult result;
+        DatabaseRevision revision;
+        std::optional<SignatureStamp> stamp;
+    };
+
     bool matches(const fs::path &path) const;
 
     Catalog catalog_;
     std::vector<std::string> labels_;
     std::vector<std::size_t> visible_;
-    std::unordered_map<fs::path, ProbeResult> probes_;
+    std::unordered_map<fs::path, CachedProbe> probes_;
     AppliedSignatures applied_;
     bool matches_only_ = false;
 };

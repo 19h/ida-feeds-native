@@ -74,7 +74,7 @@ set_target_properties(ida-feeds-worker PROPERTIES
     INSTALL_RPATH "${IDA_RUNTIME_DIR}"
 )
 
-add_library(ida_feeds_native MODULE src/plugin.cpp src/ida.cpp)
+add_library(ida_feeds_native MODULE src/plugin.cpp src/ida.cpp src/ida_apply.cpp)
 target_link_libraries(ida_feeds_native PRIVATE feeds_core feeds_sdk)
 set_target_properties(ida_feeds_native PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
 if(APPLE)

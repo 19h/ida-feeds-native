@@ -1,5 +1,5 @@
-#include "ida_bridge.hpp"
 #include "catalog_model.hpp"
+#include "ida_apply.hpp"
 #include "platform.hpp"
 #include "rust.hpp"
 
@@ -53,7 +53,19 @@ private:
 };
 
 enum class Operation { scan, probe, identify_rust, generate_rust };
-enum class Command { open, probe, apply, details, refresh, directory, matches_only, workers, rust, cancel };
+enum class Command {
+    open,
+    probe,
+    apply,
+    apply_full,
+    details,
+    refresh,
+    directory,
+    matches_only,
+    workers,
+    rust,
+    cancel
+};
 
 struct ActionDefinition {
     Command command;
@@ -62,16 +74,18 @@ struct ActionDefinition {
     const char *shortcut = nullptr;
 };
 
-constexpr std::array actions{ActionDefinition{Command::open, "open", "Open IDA Feeds (Native)"},
-                             ActionDefinition{Command::probe, "probe", "Probe selected signatures", "Ctrl+P"},
-                             ActionDefinition{Command::apply, "apply", "Apply selected signatures"},
-                             ActionDefinition{Command::details, "details", "Show probe details"},
-                             ActionDefinition{Command::refresh, "rescan", "Rescan signature directory"},
-                             ActionDefinition{Command::directory, "directory", "Set signature directory"},
-                             ActionDefinition{Command::matches_only, "matches", "Show only matches"},
-                             ActionDefinition{Command::workers, "workers", "Set probe concurrency"},
-                             ActionDefinition{Command::rust, "rust", "Generate Rust signature"},
-                             ActionDefinition{Command::cancel, "cancel", "Cancel background job"}};
+constexpr std::array actions{
+    ActionDefinition{Command::open, "open", "Open IDA Feeds (Native)"},
+    ActionDefinition{Command::probe, "probe", "Probe selected signatures", "Ctrl+P"},
+    ActionDefinition{Command::apply, "apply", "Apply selected signatures"},
+    ActionDefinition{Command::apply_full, "apply-full", "Apply selected signatures (full scan)"},
+    ActionDefinition{Command::details, "details", "Show probe details"},
+    ActionDefinition{Command::refresh, "rescan", "Rescan signature directory"},
+    ActionDefinition{Command::directory, "directory", "Set signature directory"},
+    ActionDefinition{Command::matches_only, "matches", "Show only matches"},
+    ActionDefinition{Command::workers, "workers", "Set probe concurrency"},
+    ActionDefinition{Command::rust, "rust", "Generate Rust signature"},
+    ActionDefinition{Command::cancel, "cancel", "Cancel background job"}};
 
 struct Job {
     explicit Job(Operation initial) : operation(initial) {}
@@ -84,7 +98,67 @@ struct Job {
     RustIdentity identity;
     std::vector<fs::path> paths;
     ProbeBatch batch;
+    DatabaseRevision revision{};
+    std::vector<std::optional<SignatureStamp>> stamps;
     fs::path generated;
+};
+
+class DatabaseRevisionTracker final : private event_listener_t {
+public:
+    explicit DatabaseRevisionTracker(ssize_t database) : database_(database), undo_(*this) {
+        if (!hook_event_listener(HT_IDB, this, nullptr) || !hook_event_listener(HT_IDP, &undo_, nullptr)) {
+            throw std::runtime_error("Cannot track changes to the FLIRT probe snapshot");
+        }
+    }
+
+    DatabaseRevision current() const {
+        return {analysis_, inf_get_database_change_count()};
+    }
+
+    void invalidate() {
+        if (get_dbctx_id() == database_) {
+            ++analysis_;
+        }
+    }
+
+private:
+    class UndoListener final : public event_listener_t {
+    public:
+        explicit UndoListener(DatabaseRevisionTracker &owner) : owner_(owner) {}
+
+    private:
+        ssize_t idaapi on_event(ssize_t event, va_list) noexcept override {
+            if (event == processor_t::ev_ending_undo) {
+                owner_.invalidate();
+            }
+            return 0;
+        }
+
+        DatabaseRevisionTracker &owner_;
+    };
+
+    ssize_t idaapi on_event(ssize_t event, va_list) noexcept override {
+        switch (event) {
+        case idb_event::idasgn_loaded:
+        case idb_event::renamed:
+        case idb_event::ti_changed:
+        case idb_event::make_code:
+        case idb_event::make_data:
+        case idb_event::destroyed_items:
+        case idb_event::function_added:
+        case idb_event::function_updated:
+        case idb_event::func_deleted:
+        case idb_event::segment_attrs_updated:
+            invalidate();
+            break;
+        }
+
+        return 0;
+    }
+
+    ssize_t database_;
+    std::uint64_t analysis_ = 0;
+    UndoListener undo_;
 };
 
 class Session;
@@ -117,7 +191,7 @@ public:
     Session()
         : root_(text_path(get_user_idadir()) / "sig"), db_(get_dbctx_id()),
           title_(db_ <= 0 ? "IDA Feeds (Native)" : "IDA Feeds (Native) [" + std::to_string(db_) + "]"),
-          workers_(worker_count()) {
+          workers_(worker_count()), revision_(db_) {
         support_ = module_path(&module_anchor).parent_path() / "ida-feeds-support";
         if (!hook_event_listener(HT_UI, this)) {
             throw std::runtime_error("Cannot register IDA Feeds popup hook");
@@ -164,7 +238,7 @@ public:
                                                                   registered.handler.get(), this,
                                                                   action.shortcut, nullptr, -1);
 
-            if (action.command != Command::apply) {
+            if (action.command != Command::apply && action.command != Command::apply_full) {
                 desc.flags |= ADF_NO_UNDO;
             }
             if (!register_action(desc)) {
@@ -211,7 +285,7 @@ public:
     }
 
     bool enabled(Command command, const sizevec_t &selection, TWidget *context = nullptr) const {
-        if (db_ != get_dbctx_id()) {
+        if (applying_ || db_ != get_dbctx_id()) {
             return false;
         }
         if (command == Command::open) {
@@ -230,7 +304,12 @@ public:
         if (job_) {
             return false;
         }
-        if (command == Command::apply || command == Command::probe) {
+        if (command == Command::apply || command == Command::apply_full) {
+            if (!is_auto_enabled()) {
+                return false;
+            }
+        }
+        if (command == Command::apply || command == Command::apply_full || command == Command::probe) {
             return !selection.empty() && model_.visible_count() != 0 && auto_is_ok() && get_segm_qty() != 0;
         }
         return true;
@@ -289,10 +368,13 @@ public:
                 details(selection.front());
                 break;
             case Command::probe:
-                probe(paths(selection));
+                probe(model_.application_batch({selection.begin(), selection.size()}, std::nullopt).paths);
                 break;
             case Command::apply:
-                apply(paths(selection));
+                apply(model_.application_batch({selection.begin(), selection.size()}, revision_.current()));
+                break;
+            case Command::apply_full:
+                apply(model_.application_batch({selection.begin(), selection.size()}, std::nullopt));
                 break;
             case Command::rust:
                 identify();
@@ -414,17 +496,6 @@ private:
         });
     }
 
-    std::vector<fs::path> paths(const sizevec_t &selection) const {
-        std::vector<fs::path> result;
-        for (const auto index : selection) {
-            const auto item = model_.row(index);
-            if (item && !item->signature.startup && item->applied == nullptr) {
-                result.push_back(item->signature.path);
-            }
-        }
-        return result;
-    }
-
     void probe(std::vector<fs::path> selection) {
         if (selection.empty()) {
             return;
@@ -437,32 +508,49 @@ private:
 
         auto temp = std::make_shared<TempDirectory>();
         const auto snapshot = temp->path() / "snapshot.i64";
+        const auto revision = revision_.current();
         if (!save_database(path_text(snapshot).c_str(), DBFL_TEMP)) {
             throw std::runtime_error("IDA could not save a probe snapshot");
         }
         auto job = std::make_shared<Job>(Operation::probe);
+        job->revision = revision;
         job->paths = std::move(selection);
         const auto count = workers_;
         const auto runtime = text_path(idadir(nullptr));
         printed_progress_ = 0;
         msg("IDA Feeds: probing %zu signatures with up to %u IDALib processes\n", job->paths.size(), count);
         start(job, [worker, temp, snapshot, count, runtime](Job &result, std::stop_token stop) {
+            result.stamps.reserve(result.paths.size());
+            for (const auto &path : result.paths) {
+                result.stamps.push_back(signature_stamp(path));
+            }
+
             probe_batch(worker, snapshot, result.paths, count, result.batch, stop, runtime);
         });
     }
 
-    void apply(const std::vector<fs::path> &selection) {
-        std::size_t queued = 0;
-        for (const auto &signature : selection) {
-            if (apply_signature(signature)) {
-                ++queued;
-            } else {
-                msg("IDA Feeds: refused %s\n", path_text(signature).c_str());
-            }
+    void apply(const ApplicationBatch &batch) {
+        if (batch.paths.empty()) {
+            msg("IDA Feeds: no signatures to apply, skipped %zu cached misses\n", batch.skipped_no_match);
+            return;
         }
 
-        msg("IDA Feeds: queued %zu of %zu signatures\n", queued, selection.size());
+        struct ApplicationGuard {
+            bool &active;
+            ~ApplicationGuard() {
+                active = false;
+            }
+        } guard{applying_};
 
+        applying_ = true;
+        revision_.invalidate();
+        const auto result = apply_signatures(batch.paths);
+        msg("IDA Feeds: processed %zu, refused %zu, skipped %zu cached misses\n", result.completed,
+            result.refused, batch.skipped_no_match);
+        if (result.cancelled) {
+            msg("IDA Feeds: application cancelled, removed %zu pending signatures, left %zu unqueued\n",
+                result.removed, result.unqueued);
+        }
         // The signatures bit fits in the low word. Shifting that word avoids the SDK's
         // out-of-line 128-bit shift on MSVC.
         static_assert(BWN_SIGNS >= 0 && BWN_SIGNS < 64);
@@ -544,7 +632,7 @@ private:
     }
 
     void poll() {
-        if (db_ != get_dbctx_id()) {
+        if (applying_ || db_ != get_dbctx_id()) {
             return;
         }
 
@@ -619,7 +707,8 @@ private:
             }
 
             failures += !result.error.empty();
-            model_.record_probe(std::move(finished.paths[i]), std::move(result));
+            model_.record_probe(std::move(finished.paths[i]), std::move(result), finished.revision,
+                                finished.stamps[i]);
         }
 
         model_.rebuild_visible();
@@ -669,7 +758,9 @@ private:
     ssize_t db_;
     std::string title_;
     unsigned workers_;
+    DatabaseRevisionTracker revision_;
     CatalogModel model_;
+    bool applying_ = false;
     std::optional<RustIdentity> identity_;
     std::vector<RegisteredAction> registered_actions_;
     std::string status_ = "Scanning";
