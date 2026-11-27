@@ -176,8 +176,10 @@ std::string archive_sha256(const fs::path &archive, const fs::path &log, std::st
             throw std::runtime_error("Cannot update SHA-256");
         }
     }
-    std::array<unsigned char, 32> digest;
-    if (!input.eof() || BCryptFinishHash(hash.handle, digest.data(), digest.size(), 0) < 0) {
+
+    constexpr ULONG digest_size = 32;
+    std::array<unsigned char, digest_size> digest;
+    if (!input.eof() || BCryptFinishHash(hash.handle, digest.data(), digest_size, 0) < 0) {
         throw std::runtime_error("Cannot complete SHA-256");
     }
 

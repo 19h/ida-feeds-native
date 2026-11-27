@@ -460,8 +460,14 @@ private:
                 msg("IDA Feeds: refused %s\n", path_text(signature).c_str());
             }
         }
+
         msg("IDA Feeds: queued %zu of %zu signatures\n", queued, selection.size());
-        mark_builtin_widget_by_id(BWN_SIGNS);
+
+        // The signatures bit fits in the low word. Shifting that word avoids the SDK's
+        // out-of-line 128-bit shift on MSVC.
+        static_assert(BWN_SIGNS >= 0 && BWN_SIGNS < 64);
+        const builtin_widgets_mask_t signatures_mask{uint64{1} << BWN_SIGNS};
+        mark_builtin_widgets(signatures_mask);
         update_applied();
     }
 
