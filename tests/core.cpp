@@ -187,6 +187,64 @@ void test_rust_identity(const fs::path &root) {
     require(identity.commit == commit && identity.version == "1.77.2", "Rust identity across chunk boundary");
 }
 
+void test_rust_releases(const fs::path &root) {
+    const auto tags = root / "release-tags.json";
+    write_file(tags, R"({
+        "0000000000000000000000000000000000000001": "1.99.2",
+        "0000000000000000000000000000000000000002": "1.100.0",
+        "0000000000000000000000000000000000000003": "1.99.10",
+        "0000000000000000000000000000000000000004": "1.99.2",
+        "0000000000000000000000000000000000000005": "1.101.0-beta.1",
+        "0000000000000000000000000000000000000006": "1.102.0+custom",
+        "invalid-key": "1.103.0",
+        "0000000000000000000000000000000000000007": "1.21.0",
+        "0000000000000000000000000000000000000008": "1.22.0"
+    })");
+
+    const std::vector<std::string> expected{"1.100.0", "1.99.10", "1.99.2", "1.22.0"};
+    require(rust_releases(tags) == expected, "Rust release choices must be compatible, unique, and newest first");
+    require(rust_releases(root / "missing-tags.json").empty(), "Missing release tags must allow manual entry");
+}
+
+void test_rust_distribution(const fs::path &root) {
+    const auto index = root / "manifests.txt";
+    write_file(index,
+               "static.rust-lang.org/dist/2024-02-29/channel-rust-nightly.toml\r\n"
+               "static.rust-lang.org/dist/2025-02-29/channel-rust-nightly.toml\n"
+               "static.rust-lang.org/dist/2024-03-01/channel-rust-nightly.toml\n"
+               "static.rust-lang.org/dist/2024-03-01/channel-rust-nightly.toml\n"
+               "static.rust-lang.org/dist/2024-03-01/channel-rust-beta.toml\n"
+               "static.rust-lang.org/dist/2024-03-01/channel-rust-1.99.12.toml\n"
+               "static.rust-lang.org/dist/2024-03-01/channel-rust-1.100.0.toml\n"
+               "static.rust-lang.org/dist/2017-10-12/channel-rust-1.21.0.toml\n"
+               "static.rust-lang.org/dist/2017-09-07/channel-rust-nightly.toml\n"
+               "static.rust-lang.org/dist/2017-10-07/channel-rust-beta.toml\n"
+               "example.org/dist/2024-03-02/channel-rust-nightly.toml\n");
+
+    const std::vector<std::string> expected{"1.100.0", "1.99.12", "nightly-2024-03-01",
+                                            "nightly-2024-02-29", "beta-2024-03-01"};
+    require(parse_rust_manifest_index(index) == expected, "Incorrect Rust distribution index choices");
+    require(rust_manifest_url("1.100.0") == "https://static.rust-lang.org/dist/channel-rust-1.100.0.toml",
+            "Incorrect stable Rust manifest URL");
+    require(rust_manifest_url("nightly") == "https://static.rust-lang.org/dist/channel-rust-nightly.toml",
+            "Incorrect current nightly Rust manifest URL");
+    require(rust_manifest_url("nightly-2024-02-29") ==
+                "https://static.rust-lang.org/dist/2024-02-29/channel-rust-nightly.toml",
+            "Incorrect archived nightly Rust manifest URL");
+    require(rust_manifest_url("beta-2024-03-01") == "https://static.rust-lang.org/dist/2024-03-01/channel-rust-beta.toml",
+            "Incorrect archived beta Rust manifest URL");
+
+    for (const auto *invalid : {"nightly-2025-02-29", "nightly-../2024-03-01", "nightly-2024-3-01", "1.2"}) {
+        bool rejected = false;
+        try {
+            rust_manifest_url(invalid);
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        require(rejected, "Invalid Rust version must not produce a manifest URL");
+    }
+}
+
 void test_process(const fs::path &root, const fs::path &program) {
 #ifndef _WIN32
     const auto worker = root / "extracted-worker";
@@ -282,6 +340,8 @@ static int test_main(std::span<const std::string> arguments) {
         test_application_batch(tmp.path());
         test_probe_coverage();
         test_rust_identity(tmp.path());
+        test_rust_releases(tmp.path());
+        test_rust_distribution(tmp.path());
         test_process(tmp.path(), program);
         test_worker_recovery(tmp.path(), program);
     } catch (const std::exception &error) {

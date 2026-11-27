@@ -169,10 +169,17 @@ IDA's built-in column sorting, multi-selection, and quick filtering.
   when one signature may unlock matches in another through names or references.
   All apply actions support IDA's Undo when undo is enabled for the database.
 - **Generate Rust signature** detects embedded compiler identity when present and
-  prompts for a stable release and target triple. It downloads the official
-  `rust-std` archive, checks its SHA-256 against the release manifest, invokes
-  FLAIR, and publishes the compressed signature under `rust/` in the active
-  catalog. Set `IDA_FEEDS_FLAIR` for a custom FLAIR tools directory.
+  preselects the detected release and inferred target when available. The version
+  dropdown refreshes from the [Rust distribution index](https://static.rust-lang.org/manifests.txt)
+  and lists stable releases, current `nightly` and `beta` channels, and dated
+  nightlies and betas. If the index is unavailable, it falls back to the last
+  fetched list or the bundled stable tags. You can also enter an exact version
+  or a channel date such as `nightly-2026-11-26`. The target dropdown lists
+  triples supported by the generator. IDA Feeds downloads the published
+  `rust-std` archive for the selected version and target, checks its SHA-256
+  against the distribution manifest, invokes FLAIR, and publishes the compressed
+  signature under `rust/` in the active catalog. Set `IDA_FEEDS_FLAIR` for a
+  custom FLAIR tools directory.
 
 ## Command line
 

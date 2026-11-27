@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -105,6 +106,8 @@ struct Job {
     fs::path root;
     Catalog catalog;
     RustIdentity identity;
+    std::vector<std::string> rust_versions;
+    bool rust_index_refreshed = false;
     std::vector<fs::path> paths;
     ProbeBatch batch;
     DatabaseRevision revision{};
@@ -495,7 +498,7 @@ private:
     }
 
     void identify() {
-        if (identity_) {
+        if (identity_ && std::chrono::steady_clock::now() < rust_index_refresh_) {
             generate(*identity_);
             return;
         }
@@ -506,8 +509,18 @@ private:
         const auto tags = support_ / "rust-git-tags.json";
         auto job = std::make_shared<Job>(Operation::identify_rust);
 
-        start(job, [binary, tags](Job &result, std::stop_token stop) {
-            result.identity = identify_rust(binary, tags, stop);
+        start(job, [binary, tags, identity = identity_, needs_fallback = rust_versions_.empty()](
+                       Job &result, std::stop_token stop) {
+            result.identity = identity ? *identity : identify_rust(binary, tags, stop);
+            if (stop.stop_requested()) {
+                return;
+            }
+
+            result.rust_versions = fetch_rust_manifest_index(stop);
+            result.rust_index_refreshed = !result.rust_versions.empty();
+            if (!result.rust_index_refreshed && needs_fallback) {
+                result.rust_versions = rust_releases(tags);
+            }
         });
     }
 
@@ -641,15 +654,48 @@ private:
     }
 
     void generate(const RustIdentity &identity) {
+        constexpr char form[] =
+            "Generate Rust signature\n\n\n"
+            "<Rust version or channel:b:24:26::>\n"
+            "<Rust target triple:b:0:40::>\n";
+
+        qstrvec_t release_choices;
         qstring version(identity.version.c_str());
-        if (!ask_str(&version, HIST_IDENT, "Rust release (major.minor.patch)")) {
-            return;
+        auto first = rust_versions_.begin();
+        if (first != rust_versions_.end() && !first->empty() && first->front() >= '0' && first->front() <= '9') {
+            release_choices.emplace_back(first->c_str());
+            if (version.empty()) {
+                version = first->c_str();
+            }
+            ++first;
         }
+        release_choices.emplace_back("nightly");
+        release_choices.emplace_back("beta");
+        for (; first != rust_versions_.end(); ++first) {
+            release_choices.emplace_back(first->c_str());
+        }
+
         const auto guessed = guess_target();
-        qstring target(guessed.c_str());
-        if (!ask_str(&target, HIST_IDENT, "Rust target triple")) {
-            return;
+        qstrvec_t target_choices;
+        target_choices.emplace_back("Select a target");
+        int target_index = 0;
+        for (const auto &target : rust_targets) {
+            if (target.triple == guessed) {
+                target_index = static_cast<int>(target_choices.size());
+            }
+            target_choices.emplace_back(target.triple.data());
         }
+
+        do {
+            if (ask_form(form, &release_choices, &version, &target_choices, &target_index) != 1) {
+                return;
+            }
+            if (target_index <= 0) {
+                warning("Select a Rust target triple.");
+            }
+        } while (target_index <= 0);
+
+        const auto &target = target_choices[target_index];
         qstring custom_flair;
         const auto flair = qgetenv("IDA_FEEDS_FLAIR", &custom_flair)
                                ? text_path(custom_flair.c_str())
@@ -715,6 +761,11 @@ private:
             break;
         case Operation::identify_rust:
             identity_ = std::move(finished.identity);
+            if (!finished.rust_versions.empty()) {
+                rust_versions_ = std::move(finished.rust_versions);
+            }
+            rust_index_refresh_ = std::chrono::steady_clock::now() +
+                                  (finished.rust_index_refreshed ? std::chrono::minutes(10) : std::chrono::minutes(1));
             if (widget_ != nullptr) {
                 generate(*identity_);
             }
@@ -793,6 +844,8 @@ private:
     CatalogModel model_;
     bool applying_ = false;
     std::optional<RustIdentity> identity_;
+    std::vector<std::string> rust_versions_;
+    std::chrono::steady_clock::time_point rust_index_refresh_{};
     std::vector<RegisteredAction> registered_actions_;
     std::string status_ = "Scanning";
     std::shared_ptr<Job> job_;

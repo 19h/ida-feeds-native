@@ -3,9 +3,14 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <iterator>
+#include <map>
 #include <regex>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 
@@ -14,6 +19,11 @@ namespace {
 using namespace std::string_view_literals;
 
 constexpr std::string_view rust_dist = "https://static.rust-lang.org/dist/";
+constexpr std::string_view rust_manifest_index = "https://static.rust-lang.org/manifests.txt";
+// These are the first manifests in each channel with the full rustc commit.
+constexpr std::array earliest_stable_manifest{1u, 22u, 0u};
+constexpr std::string_view earliest_nightly_manifest = "2017-09-08";
+constexpr std::string_view earliest_beta_manifest = "2017-10-12";
 
 std::string_view trim(std::string_view text) {
     const auto first = text.find_first_not_of(" \t\r\n");
@@ -27,26 +37,56 @@ bool is_hex(std::string_view text, std::size_t count) {
     return text.size() == count && text.find_first_not_of("0123456789abcdefABCDEF") == text.npos;
 }
 
-bool is_release(const std::string &text) {
-    static const std::regex pattern(R"([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})");
-    return std::regex_match(text, pattern);
+std::optional<unsigned> decimal(std::string_view text) {
+    unsigned value = 0;
+    if (text.empty() || text.size() > 4) {
+        return std::nullopt;
+    }
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    if (result.ec != std::errc{} || result.ptr != end) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+std::optional<std::array<unsigned, 3>> release_number(std::string_view text) {
+    std::array<unsigned, 3> numbers{};
+    for (std::size_t index = 0; index < numbers.size(); ++index) {
+        const auto separator = text.find('.');
+        if ((separator == text.npos) != (index == numbers.size() - 1)) {
+            return std::nullopt;
+        }
+        const auto number = decimal(text.substr(0, separator));
+        if (!number) {
+            return std::nullopt;
+        }
+        numbers[index] = *number;
+        if (separator != text.npos) {
+            text.remove_prefix(separator + 1);
+        }
+    }
+    return numbers;
+}
+
+bool valid_archive_date(std::string_view date) {
+    if (date.size() != 10 || date[4] != '-' || date[7] != '-') {
+        return false;
+    }
+    const auto year = decimal(date.substr(0, 4));
+    const auto month = decimal(date.substr(5, 2));
+    const auto day = decimal(date.substr(8, 2));
+    return year && *year != 0 && month && day &&
+           (std::chrono::year(static_cast<int>(*year)) / *month / *day).ok();
 }
 
 std::string pat_tool(std::string_view target) {
-    constexpr std::array supported{
-        std::pair{"x86_64-pc-windows-gnu"sv, "pcf"sv},   std::pair{"x86_64-pc-windows-msvc"sv, "pcf"sv},
-        std::pair{"i686-pc-windows-gnu"sv, "pcf"sv},     std::pair{"i686-pc-windows-msvc"sv, "pcf"sv},
-        std::pair{"aarch64-pc-windows-msvc"sv, "pcf"sv}, std::pair{"x86_64-unknown-linux-gnu"sv, "pelf"sv},
-        std::pair{"i686-unknown-linux-gnu"sv, "pelf"sv}, std::pair{"aarch64-unknown-linux-gnu"sv, "pelf"sv},
-        std::pair{"x86_64-unknown-none"sv, "pelf"sv},    std::pair{"aarch64-apple-darwin"sv, "pmacho"sv},
-        std::pair{"x86_64-apple-darwin"sv, "pmacho"sv},
-    };
-    for (const auto &[triple, tool] : supported) {
-        if (triple == target) {
-            return std::string(tool);
-        }
+    const auto found = std::ranges::find(rust_targets, target, &RustTarget::triple);
+    if (found == rust_targets.end()) {
+        throw std::runtime_error("Unsupported Rust target: " + std::string(target));
     }
-    throw std::runtime_error("Unsupported Rust target: " + std::string(target));
+
+    return std::string(found->pattern_tool);
 }
 
 void checked(const std::vector<std::string> &args, const fs::path &log, std::stop_token stop) {
@@ -123,7 +163,10 @@ Manifest parse_manifest(const fs::path &path, const std::string &target) {
         manifest.url = std::move(manifest.xz_url);
         manifest.hash = std::move(manifest.xz_hash);
     }
-    if (!is_hex(manifest.commit, 40) || !is_hex(manifest.hash, 64) || manifest.url.empty()) {
+    if (!is_hex(manifest.commit, 40)) {
+        throw std::runtime_error("Rust distribution manifest has no full compiler commit");
+    }
+    if (!is_hex(manifest.hash, 64) || manifest.url.empty()) {
         throw std::runtime_error("Manifest has no complete rust-std entry for " + target);
     }
     return manifest;
@@ -148,7 +191,7 @@ std::string release_for_commit(const fs::path &tags, const std::string &commit) 
         const auto end = start == line.npos ? line.npos : line.find('"', start + 1);
         if (end != line.npos) {
             auto version = line.substr(start + 1, end - start - 1);
-            if (is_release(version)) {
+            if (release_number(version)) {
                 return version;
             }
         }
@@ -177,6 +220,113 @@ void omit_collisions(const fs::path &path) {
     fs::rename(replacement, path);
 }
 } // namespace
+
+std::vector<std::string> rust_releases(const fs::path &tags) {
+    std::ifstream input(tags);
+    if (!input) {
+        return {};
+    }
+
+    const std::string contents{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    static const std::regex entry(R"tag("[0-9a-fA-F]{40}"\s*:\s*"([0-9.]+)")tag");
+    std::map<std::array<unsigned, 3>, std::string, std::greater<>> releases;
+
+    for (auto match = std::sregex_iterator(contents.begin(), contents.end(), entry);
+         match != std::sregex_iterator(); ++match) {
+        auto version = (*match)[1].str();
+        const auto numbers = release_number(version);
+        if (numbers && *numbers >= earliest_stable_manifest) {
+            releases.try_emplace(*numbers, std::move(version));
+        }
+    }
+
+    std::vector<std::string> result;
+    result.reserve(releases.size());
+    for (auto &[numbers, version] : releases) {
+        result.push_back(std::move(version));
+    }
+    return result;
+}
+
+std::vector<std::string> parse_rust_manifest_index(const fs::path &index) {
+    constexpr auto prefix = "static.rust-lang.org/dist/"sv;
+    constexpr auto filename = "channel-rust-"sv;
+    constexpr auto suffix = ".toml"sv;
+    std::map<std::array<unsigned, 3>, std::string, std::greater<>> stable;
+    std::set<std::string, std::greater<>> nightly;
+    std::set<std::string, std::greater<>> beta;
+
+    std::ifstream input(index);
+    std::string line;
+    while (std::getline(input, line)) {
+        auto path = trim(line);
+        if (!path.starts_with(prefix) || !path.ends_with(suffix)) {
+            continue;
+        }
+        path.remove_prefix(prefix.size());
+        path.remove_suffix(suffix.size());
+        const auto date = path.substr(0, 10);
+        if (!valid_archive_date(date) || path.size() <= date.size() || path[date.size()] != '/') {
+            continue;
+        }
+        path.remove_prefix(date.size() + 1);
+        if (!path.starts_with(filename)) {
+            continue;
+        }
+        const auto version = path.substr(filename.size());
+
+        if (version == "nightly" && date >= earliest_nightly_manifest) {
+            nightly.emplace("nightly-" + std::string(date));
+        } else if (version == "beta" && date >= earliest_beta_manifest) {
+            beta.emplace("beta-" + std::string(date));
+        } else if (const auto numbers = release_number(version); numbers && *numbers >= earliest_stable_manifest) {
+            stable.try_emplace(*numbers, version);
+        }
+    }
+
+    std::vector<std::string> choices;
+    choices.reserve(stable.size() + nightly.size() + beta.size());
+    for (auto &[numbers, version] : stable) {
+        choices.push_back(std::move(version));
+    }
+    choices.insert(choices.end(), nightly.begin(), nightly.end());
+    choices.insert(choices.end(), beta.begin(), beta.end());
+    return choices;
+}
+
+std::vector<std::string> fetch_rust_manifest_index(std::stop_token stop) {
+    try {
+        const TempDirectory staging;
+        const auto index = staging.path() / "manifests.txt";
+        const auto log = staging.path() / "curl.log";
+        const std::vector<std::string> args{
+            path_text(system_tool("curl")), "-q", "--fail", "--silent", "--proto", "=https",
+            "--connect-timeout", "3", "--max-time", "6", "--max-filesize", "2000000",
+            "--output", path_text(index), "--", std::string(rust_manifest_index),
+        };
+        if (run_process(args, log, stop, std::chrono::seconds(8)) == 0) {
+            return parse_rust_manifest_index(index);
+        }
+    } catch (const std::runtime_error &) {
+        // The bundled tag catalog remains available when refreshing fails.
+    }
+    return {};
+}
+
+std::string rust_manifest_url(std::string_view version) {
+    if (release_number(version) || version == "nightly" || version == "beta") {
+        return std::string(rust_dist) + "channel-rust-" + std::string(version) + ".toml";
+    }
+    const auto separator = version.find('-');
+    if (separator != version.npos) {
+        const auto channel = version.substr(0, separator);
+        const auto date = version.substr(separator + 1);
+        if ((channel == "nightly" || channel == "beta") && valid_archive_date(date)) {
+            return std::string(rust_dist) + std::string(date) + "/channel-rust-" + std::string(channel) + ".toml";
+        }
+    }
+    throw std::runtime_error("Enter a Rust release, nightly, beta, or a channel with a date (YYYY-MM-DD)");
+}
 
 RustIdentity identify_rust(const fs::path &binary, const fs::path &tags, std::stop_token stop) {
     std::ifstream input(binary, std::ios::binary);
@@ -211,7 +361,7 @@ RustIdentity identify_rust(const fs::path &binary, const fs::path &tags, std::st
                 const auto end = data.find_first_not_of("0123456789.", start);
                 if (end != data.npos && data[end] != '-' && data[end] != '+') {
                     auto version = std::string(data.substr(start, end - start));
-                    if (is_release(version)) {
+                    if (release_number(version)) {
                         result.version = std::move(version);
                         break;
                     }
@@ -231,9 +381,7 @@ RustIdentity identify_rust(const fs::path &binary, const fs::path &tags, std::st
 }
 
 fs::path generate_rust_signature(const RustRequest &request, std::stop_token stop) {
-    if (!is_release(request.version)) {
-        throw std::runtime_error("Rust version must be a stable release (major.minor.patch)");
-    }
+    const auto manifest_url = rust_manifest_url(request.version);
     if (!request.commit.empty() && !is_hex(request.commit, 40)) {
         throw std::runtime_error("Invalid rustc commit");
     }
@@ -252,11 +400,10 @@ fs::path generate_rust_signature(const RustRequest &request, std::stop_token sto
     const auto log = root / "tool.log";
     const auto manifest_path = root / "manifest.toml";
     const auto archive = root / "rust-std.tar";
-    download(std::string(rust_dist) + "channel-rust-" + request.version + ".toml", manifest_path, log, stop,
-             "5000000");
+    download(manifest_url, manifest_path, log, stop, "5000000");
     const auto manifest = parse_manifest(manifest_path, request.target);
     if (!request.commit.empty() && lowercase(request.commit) != manifest.commit) {
-        throw std::runtime_error("The Rust release does not match the detected compiler commit");
+        throw std::runtime_error("The Rust toolchain does not match the detected compiler commit");
     }
 
     const auto stem = "rust-autosig-" + manifest.commit + "-" + request.target;
