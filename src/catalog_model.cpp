@@ -1,5 +1,8 @@
 #include "catalog_model.hpp"
 #include "platform.hpp"
+#include "probe_coverage.hpp"
+
+#include <algorithm>
 
 namespace feeds {
 
@@ -66,11 +69,25 @@ void CatalogModel::rebuild_visible() {
     }
 }
 
-ApplicationBatch CatalogModel::application_batch(std::span<const std::size_t> selection,
-                                                 std::optional<DatabaseRevision> revision,
-                                                 ApplicationScope scope) const {
-    ApplicationBatch batch;
-    batch.paths.reserve(selection.size());
+const ProbeResult *CatalogModel::current_probe(const fs::path &path, DatabaseRevision revision) const {
+    const auto probe = probes_.find(path);
+    if (probe == probes_.end()) {
+        return nullptr;
+    }
+
+    const auto &cached = probe->second;
+    if (cached.revision == revision && cached.result.modules && cached.result.error.empty() && cached.stamp &&
+        cached.stamp == signature_stamp(path)) {
+        return &cached.result;
+    }
+
+    return nullptr;
+}
+
+ProbeSelection CatalogModel::probe_selection(std::span<const std::size_t> selection,
+                                             DatabaseRevision revision) const {
+    ProbeSelection result;
+    result.paths.reserve(selection.size());
 
     for (const auto index : selection) {
         if (index >= visible_.size()) {
@@ -82,29 +99,73 @@ ApplicationBatch CatalogModel::application_batch(std::span<const std::size_t> se
             continue;
         }
 
-        const ProbeResult *current = nullptr;
-        const auto probe = probes_.find(signature.path);
-        if (revision && probe != probes_.end()) {
-            const auto &cached = probe->second;
-            if (cached.revision == *revision && cached.result.error.empty() && cached.stamp &&
-                cached.stamp == signature_stamp(signature.path)) {
-                current = &cached.result;
-            }
+        if (current_probe(signature.path, revision) != nullptr) {
+            ++result.reused;
+        } else {
+            result.paths.push_back(signature.path);
         }
+    }
+
+    return result;
+}
+
+ApplicationBatch CatalogModel::application_batch(std::span<const std::size_t> selection,
+                                                 std::optional<DatabaseRevision> revision,
+                                                 ApplicationScope scope) const {
+    ApplicationBatch batch;
+    batch.paths.reserve(selection.size());
+    std::vector<ProbeCoverageInput> coverage;
+
+    for (const auto index : selection) {
+        if (index >= visible_.size()) {
+            continue;
+        }
+
+        const auto &signature = catalog_.entries[visible_[index]];
+        if (signature.startup || applied_.contains(signature.path)) {
+            continue;
+        }
+
+        const auto *current = revision ? current_probe(signature.path, *revision) : nullptr;
 
         if (current != nullptr && current->modules == 0 && current->matches.empty()) {
             ++batch.skipped_no_match;
             continue;
         }
-        if (scope == ApplicationScope::probed_addresses) {
+        if (scope != ApplicationScope::scan_signatures) {
             if (current == nullptr || current->candidates.empty()) {
                 ++batch.skipped_without_addresses;
                 continue;
             }
             batch.candidates.emplace(signature.path, current->candidates);
         }
+        if (scope == ApplicationScope::covering_signatures) {
+            // Module count approximates decode work. A floor accounts for
+            // the fixed costs of opening a file and scheduling a FLIRT pass.
+            coverage.push_back({current->matches, std::max(signature.modules, 512U)});
+        }
 
         batch.paths.push_back(signature.path);
+    }
+
+    if (!coverage.empty()) {
+        const auto plan = cover_probe_matches(coverage);
+        batch.covered_probe_claims = plan.claims;
+        batch.skipped_redundant = batch.paths.size() - plan.indices.size();
+
+        std::vector<fs::path> selected;
+        selected.reserve(plan.indices.size());
+        auto keep = plan.indices.begin();
+        for (std::size_t index = 0; index < batch.paths.size(); ++index) {
+            auto &path = batch.paths[index];
+            if (keep != plan.indices.end() && *keep == index) {
+                selected.push_back(std::move(path));
+                ++keep;
+            } else {
+                batch.candidates.erase(path);
+            }
+        }
+        batch.paths = std::move(selected);
     }
 
     return batch;

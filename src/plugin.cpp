@@ -56,6 +56,7 @@ enum class Operation { scan, probe, identify_rust, generate_rust };
 enum class Command {
     open,
     probe,
+    apply_cover,
     apply_probed,
     apply,
     apply_full,
@@ -78,6 +79,7 @@ struct ActionDefinition {
 constexpr std::array actions{
     ActionDefinition{Command::open, "open", "Open IDA Feeds (Native)"},
     ActionDefinition{Command::probe, "probe", "Probe selected signatures", "Ctrl+P"},
+    ActionDefinition{Command::apply_cover, "apply-cover", "Apply covering signatures"},
     ActionDefinition{Command::apply_probed, "apply-probed", "Apply probed matches (fast)"},
     ActionDefinition{Command::apply, "apply", "Apply selected signatures"},
     ActionDefinition{Command::apply_full, "apply-full", "Apply selected signatures (full scan)"},
@@ -90,7 +92,8 @@ constexpr std::array actions{
     ActionDefinition{Command::cancel, "cancel", "Cancel background job"}};
 
 constexpr bool is_apply_command(Command command) {
-    return command == Command::apply_probed || command == Command::apply || command == Command::apply_full;
+    return command == Command::apply_cover || command == Command::apply_probed || command == Command::apply ||
+           command == Command::apply_full;
 }
 
 struct Job {
@@ -372,11 +375,15 @@ public:
                 details(selection.front());
                 break;
             case Command::probe:
-                probe(model_.application_batch({selection.begin(), selection.size()}, std::nullopt).paths);
+                probe(model_.probe_selection({selection.begin(), selection.size()}, revision_.current()));
                 break;
             case Command::apply_probed:
                 apply(model_.application_batch({selection.begin(), selection.size()}, revision_.current(),
                                                ApplicationScope::probed_addresses));
+                break;
+            case Command::apply_cover:
+                apply(model_.application_batch({selection.begin(), selection.size()}, revision_.current(),
+                                               ApplicationScope::covering_signatures));
                 break;
             case Command::apply:
                 apply(model_.application_batch({selection.begin(), selection.size()}, revision_.current()));
@@ -504,8 +511,11 @@ private:
         });
     }
 
-    void probe(std::vector<fs::path> selection) {
-        if (selection.empty()) {
+    void probe(ProbeSelection selection) {
+        if (selection.reused != 0) {
+            msg("IDA Feeds: reused %zu current probe results\n", selection.reused);
+        }
+        if (selection.paths.empty()) {
             return;
         }
         const auto worker = executable_path(support_ / "ida-feeds-worker");
@@ -522,7 +532,7 @@ private:
         }
         auto job = std::make_shared<Job>(Operation::probe);
         job->revision = revision;
-        job->paths = std::move(selection);
+        job->paths = std::move(selection.paths);
         const auto count = workers_;
         const auto runtime = text_path(idadir(nullptr));
         printed_progress_ = 0;
@@ -553,6 +563,10 @@ private:
 
         applying_ = true;
         revision_.invalidate();
+        if (batch.covered_probe_claims != 0) {
+            msg("IDA Feeds: %zu signatures cover %zu distinct probe matches, omitted %zu alternatives\n",
+                batch.paths.size(), batch.covered_probe_claims, batch.skipped_redundant);
+        }
         const auto result = apply_signatures(batch);
         msg("IDA Feeds: processed %zu, refused %zu, skipped %zu cached misses\n", result.completed,
             result.refused, batch.skipped_no_match);

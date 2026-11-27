@@ -2,6 +2,7 @@
 #include "catalog_model.hpp"
 #include "platform.hpp"
 #include "probe.hpp"
+#include "probe_coverage.hpp"
 #include "rust.hpp"
 
 #include <algorithm>
@@ -135,6 +136,10 @@ void test_application_batch(const fs::path &root) {
     model.set_applied({{applied, {true, 1}}});
     write_file(changed, "updated signature");
 
+    const auto warm_probe = model.probe_selection(selection, revision);
+    require(warm_probe.reused == 2 && warm_probe.paths == std::vector{stale, changed, failed, unprobed},
+            "Repeated probes must reuse current results and retry stale or failed selections");
+
     const auto cached = model.application_batch(selection, revision);
     const std::vector expected_cached{stale, changed, matched, failed, unprobed};
     require(cached.skipped_no_match == 1 && cached.paths == expected_cached && cached.candidates.empty(),
@@ -154,6 +159,20 @@ void test_application_batch(const fs::path &root) {
     const auto changed_database = model.application_batch(selection, DatabaseRevision{2, 2});
     require(changed_database.skipped_no_match == 0 && changed_database.paths == expected_full,
             "Database changes must invalidate cached misses");
+}
+
+void test_probe_coverage() {
+    const std::array expensive{Match{1, "a"}, Match{2, "b"}};
+    const std::array cheap{Match{1, "a"}, Match{2, "b"}, Match{2, "b"}};
+    const std::array first{Match{3, "c"}};
+    const std::array competing{Match{3, "other_c"}};
+    const std::array inputs{ProbeCoverageInput{expensive, 10}, ProbeCoverageInput{first, 10},
+                            ProbeCoverageInput{competing, 4}, ProbeCoverageInput{cheap, 1},
+                            ProbeCoverageInput{first, 1}};
+
+    const auto plan = cover_probe_matches(inputs);
+    require(plan.claims == 4 && plan.indices == std::vector<std::size_t>{1, 2, 3},
+            "Coverage must keep the first claimant at conflicts and choose cheaper uncontested alternatives");
 }
 
 void test_rust_identity(const fs::path &root) {
@@ -261,6 +280,7 @@ static int test_main(std::span<const std::string> arguments) {
         test_catalog(tmp.path());
         test_result_protocol();
         test_application_batch(tmp.path());
+        test_probe_coverage();
         test_rust_identity(tmp.path());
         test_process(tmp.path(), program);
         test_worker_recovery(tmp.path(), program);

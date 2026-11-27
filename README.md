@@ -142,7 +142,18 @@ IDA's built-in column sorting, multi-selection, and quick filtering.
 - **Probe selected signatures** tests each selection against the same IDB
   snapshot. **Recognized** reports IDA's recognized-module count. **Functions**
   counts unique addresses reported by IDA's match callback. Enter opens the
-  selected result. Enter again on a matched address jumps to it.
+  selected result. Enter again on a matched address jumps to it. Repeated
+  probes reuse successful results for the current database revision and
+  unchanged signature files. Rescanning the signature directory clears the
+  probe results.
+- **Apply covering signatures** chooses a smaller set of signatures that
+  collectively reported every distinct address-and-name match in the selected
+  current probes. It keeps the earliest signature for addresses with competing
+  names and favors cheaper signatures for the remaining matches. IDA applies
+  the chosen files in selection order at probed addresses.
+  Omitting overlapping signatures can change the final names and signature
+  attribution. Use **Apply probed matches (fast)** to try every signature with
+  current probe addresses.
 - **Apply probed matches (fast)** gives IDA the module candidate addresses
   observed during probing. IDA still matches and applies the original
   signatures in order. This mode skips signatures without current probe

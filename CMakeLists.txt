@@ -48,6 +48,7 @@ add_library(feeds_core STATIC
     src/process.cpp
     ${feeds_platform_source}
     src/probe.cpp
+    src/probe_coverage.cpp
     src/rust.cpp
 )
 target_link_libraries(feeds_core PUBLIC Threads::Threads ${CMAKE_DL_LIBS})

@@ -39,14 +39,21 @@ struct DatabaseRevision {
     bool operator==(const DatabaseRevision &) const = default;
 };
 
+struct ProbeSelection {
+    std::vector<fs::path> paths;
+    std::size_t reused = 0;
+};
+
 struct ApplicationBatch {
     std::vector<fs::path> paths;
     std::size_t skipped_no_match = 0;
     std::size_t skipped_without_addresses = 0;
+    std::size_t skipped_redundant = 0;
+    std::size_t covered_probe_claims = 0;
     std::unordered_map<fs::path, std::vector<std::uint64_t>> candidates;
 };
 
-enum class ApplicationScope { scan_signatures, probed_addresses };
+enum class ApplicationScope { scan_signatures, probed_addresses, covering_signatures };
 
 class CatalogModel {
 public:
@@ -57,6 +64,7 @@ public:
     void set_matches_only(bool matches_only);
     void rebuild_visible();
 
+    ProbeSelection probe_selection(std::span<const std::size_t> selection, DatabaseRevision revision) const;
     ApplicationBatch application_batch(std::span<const std::size_t> selection,
                                        std::optional<DatabaseRevision> revision,
                                        ApplicationScope scope = ApplicationScope::scan_signatures) const;
@@ -71,6 +79,7 @@ private:
         std::optional<SignatureStamp> stamp;
     };
 
+    const ProbeResult *current_probe(const fs::path &path, DatabaseRevision revision) const;
     bool matches(const fs::path &path) const;
 
     Catalog catalog_;
